@@ -34,7 +34,9 @@ export function chooseAccount(params: {
 	skipReasons?: Map<number, string>;
 	stickyBoostByAccount?: Record<number, number>;
 	pidOffsetEnabled?: boolean;
-	schedulingStrategy?: "hybrid" | "sequential";
+	schedulingStrategy?: "hybrid" | "sequential" | "staged";
+	globalActiveIndex?: number | null;
+	stagedUsageByAccount?: ReadonlyMap<number, number>;
 }): ManagedAccount | null {
 	const {
 		accountManager,
@@ -50,11 +52,13 @@ export function chooseAccount(params: {
 		stickyBoostByAccount,
 		pidOffsetEnabled,
 		schedulingStrategy,
+		globalActiveIndex,
+		stagedUsageByAccount,
 	} = params;
 
-	// Manual pin (from `codex-multi-auth switch <n>`) overrides every other
-	// selection signal. We do NOT call markSwitched here — the proxy must not
-	// clobber the pin set by the CLI. See issue #474.
+	// A legacy persisted pin or invocation-scoped `--account` pin overrides
+	// every other selection signal. Current manual switch commands clear the
+	// legacy pin and update the global active account instead.
 	if (typeof pinnedIndex === "number") {
 		if (attemptedIndexes.has(pinnedIndex)) {
 			skipReasons?.set(pinnedIndex, "already-attempted");
@@ -83,6 +87,19 @@ export function chooseAccount(params: {
 			return null;
 		}
 		return pinned;
+	}
+
+	if (schedulingStrategy === "staged") {
+		return chooseStagedAccount({
+			accountManager,
+			family,
+			model,
+			attemptedIndexes,
+			policy,
+			skipReasons,
+			globalActiveIndex,
+			usageByAccount: stagedUsageByAccount,
+		});
 	}
 
 	// Sequential / drain-first mode (issue #509): the active account governs ALL
@@ -185,6 +202,135 @@ export function chooseAccount(params: {
 		policy,
 		skipReasons,
 	});
+}
+
+export const STAGED_CEILINGS = [90, 95, 98, 100] as const;
+
+export function getStagedCeiling(params: {
+	accountManager: AccountManager;
+	family: ModelFamily;
+	model: string | null;
+	policy: RuntimePolicyDecision | null;
+	usageByAccount?: ReadonlyMap<number, number>;
+	attemptedIndexes?: ReadonlySet<number>;
+}): number {
+	const attemptedIndexes = params.attemptedIndexes ?? new Set<number>();
+	const readableUsage = params.accountManager
+		.getAccountsSnapshot()
+		.filter(
+			(account) =>
+				!attemptedIndexes.has(account.index) &&
+				!params.policy?.blockedAccountIndexes.has(account.index) &&
+				params.accountManager.getAccountRuntimeSkipReason(
+					account.index,
+					params.family,
+					params.model,
+				) === null,
+		)
+		.map((account) => params.usageByAccount?.get(account.index))
+		.filter((value): value is number => typeof value === "number");
+	return (
+		STAGED_CEILINGS.find((candidate) =>
+			readableUsage.some((used) => used < candidate),
+		) ?? 100
+	);
+}
+
+function chooseStagedAccount(params: {
+	accountManager: AccountManager;
+	family: ModelFamily;
+	model: string | null;
+	attemptedIndexes: ReadonlySet<number>;
+	policy: RuntimePolicyDecision | null;
+	skipReasons?: Map<number, string>;
+	globalActiveIndex?: number | null;
+	usageByAccount?: ReadonlyMap<number, number>;
+}): ManagedAccount | null {
+	const {
+		accountManager,
+		family,
+		model,
+		attemptedIndexes,
+		policy,
+		skipReasons,
+		globalActiveIndex,
+		usageByAccount,
+	} = params;
+	const accounts = accountManager.getAccountsSnapshot();
+
+	const runtimeReason = (index: number): string | null => {
+		if (policy?.blockedAccountIndexes.has(index)) return "policy-blocked";
+		return accountManager.getAccountRuntimeSkipReason(index, family, model);
+	};
+	const eligible = (index: number): ManagedAccount | null => {
+		if (attemptedIndexes.has(index)) {
+			skipReasons?.set(index, "already-attempted");
+			return null;
+		}
+		const reason = runtimeReason(index);
+		if (reason) {
+			skipReasons?.set(index, reason);
+			return null;
+		}
+		return accountManager.getAccountByIndex(index);
+	};
+
+	// Stage progression must be based only on accounts that can actually carry
+	// the request. A disabled, policy-blocked, or cooling-down account below the
+	// current ceiling must not hold every healthy account at that stage.
+	const ceiling = getStagedCeiling({
+		accountManager,
+		family,
+		model,
+		policy,
+		usageByAccount,
+		attemptedIndexes,
+	});
+	const activeIndex =
+		typeof globalActiveIndex === "number" &&
+		globalActiveIndex >= 0 &&
+		globalActiveIndex < accounts.length
+			? globalActiveIndex
+			: accounts[0]?.index;
+	const active =
+		typeof activeIndex === "number" ? eligible(activeIndex) : null;
+	if (active) {
+		const activeUsage = usageByAccount?.get(active.index);
+		if (typeof activeUsage !== "number" || activeUsage < ceiling) {
+			// The disk cursor may already match while this long-running manager's
+			// in-memory cursor is stale. The manager method is idempotent, so always
+			// reconcile memory before a later debounced save snapshots it.
+			accountManager.markGloballySwitched(active, "rotation");
+			return active;
+		}
+	}
+
+	const candidates = accounts
+		.map((account) => {
+			const live = eligible(account.index);
+			if (!live) return null;
+			const used = usageByAccount?.get(account.index);
+			if (typeof used === "number" && used >= ceiling) {
+				return null;
+			}
+			return { account: live, used };
+		})
+		.filter(
+			(
+				value,
+			): value is { account: ManagedAccount; used: number | undefined } =>
+				value !== null,
+		)
+		.sort((left, right) => {
+			const leftUsed = left.used ?? Number.POSITIVE_INFINITY;
+			const rightUsed = right.used ?? Number.POSITIVE_INFINITY;
+			return leftUsed - rightUsed || left.account.index - right.account.index;
+		});
+	const selected = candidates[0]?.account ?? null;
+	if (selected) {
+		accountManager.markGloballySwitched(selected, "rotation");
+	}
+	return selected;
 }
 
 /**

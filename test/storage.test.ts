@@ -4332,6 +4332,8 @@ describe("storage", () => {
 
 it("clearAccounts removes discovered backup artifacts as well as fixed slots", async () => {
 	const storagePath = getStoragePath();
+	const mutationLockPath = `${storagePath}.mutation.lock`;
+	const retiredMutationLockPath = `${mutationLockPath}.stale-review`;
 	const discoveredBackup = join(
 		dirname(storagePath),
 		"openai-codex-accounts.json.20260310-010101.json",
@@ -4355,9 +4357,20 @@ it("clearAccounts removes discovered backup artifacts as well as fixed slots", a
 	};
 	await fs.writeFile(storagePath, JSON.stringify(storage), "utf-8");
 	await fs.writeFile(discoveredBackup, JSON.stringify(storage), "utf-8");
+	await fs.writeFile(retiredMutationLockPath, "retired-owner\n", "utf-8");
+	const unlinkSpy = vi.spyOn(fs, "unlink");
 
-	await clearAccounts();
+	try {
+		await clearAccounts();
 
-	expect(existsSync(storagePath)).toBe(false);
-	expect(existsSync(discoveredBackup)).toBe(false);
+		expect(existsSync(storagePath)).toBe(false);
+		expect(existsSync(discoveredBackup)).toBe(false);
+		expect(existsSync(retiredMutationLockPath)).toBe(true);
+		expect(unlinkSpy.mock.calls.map(([target]) => String(target))).not.toContain(
+			mutationLockPath,
+		);
+	} finally {
+		unlinkSpy.mockRestore();
+		await removeWithRetry(retiredMutationLockPath, { force: true });
+	}
 });

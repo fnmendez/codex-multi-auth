@@ -77,12 +77,13 @@ Biome, prefer ESLint's verdict for correctness and surface formatting
 conflicts in a PR so they can be resolved intentionally rather than
 silenced.
 
-### `prepare` Hook Installs Husky On Every `npm install`
+### `prepare` Builds The Package And Installs Husky
 
-`package.json` `scripts.prepare` runs `husky` at install time to wire
-the pre-commit hook. This is an install-time side effect: running
-`npm install` or `npm ci` mutates `.git/hooks/`. That is intentional
-for the `lint-staged` flow, but contributors should be aware:
+`package.json` `scripts.prepare` builds `dist/` before running `husky`.
+The build keeps installs from a Git branch or local checkout aligned with the
+checked-out source instead of packaging stale generated output. Running
+`npm install` or `npm ci` also mutates `.git/hooks/`; that is intentional for
+the `lint-staged` flow, but contributors should be aware:
 
 - cloning the repo then running `npm install` will overwrite any
   custom pre-commit hook you had set locally

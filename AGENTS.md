@@ -4,7 +4,7 @@ Generated: 2026-04-25
 Commit: a87e005
 Validated: 2026-06-10 against commit 98d9819 (repo audit; claims re-checked against the tree, content not regenerated)
 Branch: main
-Package version: 2.7.1
+Package version: 2.8.0
 
 ## OVERVIEW
 
@@ -62,7 +62,7 @@ Package version: 2.7.1
 | Device-code login | `lib/auth/device-auth.ts` | headless/remote login (`login --device-auth`) |
 | OAuth callback server | `lib/auth/server.ts` | binds port 1455 |
 | WSL / Windows host detection | `lib/wsl.ts` | callback port contention + browser host guidance for WSL installs |
-| Account pool and selection | `lib/accounts.ts`, `lib/rotation.ts`, `lib/runtime/rotation-account-selection.ts` | health scoring, cooldowns, pin → sequential\|affinity → hybrid → scan |
+| Account pool and selection | `lib/accounts.ts`, `lib/rotation.ts`, `lib/runtime/rotation-account-selection.ts` | health scoring, cooldowns, pin → staged/sequential/hybrid strategy → scan |
 | Local governance | `lib/usage/`, `lib/budget-guard.ts`, `lib/account-policy.ts`, `lib/routing-profiles.ts`, `lib/policy/runtime-policy.ts` | usage ledger, budgets, tags/weights, project routing, composed runtime decisions |
 | Capability / model matrix | `lib/capability-policy.ts`, `lib/model-capability-matrix.ts` | unsupported-model suppression and per-account model matrix |
 | Local bridge | `lib/local-bridge.ts`, `lib/local-client-tokens.ts` | loopback OpenAI-compatible forwarder + hashed bearer tokens |
@@ -140,4 +140,3 @@ npm run vendor:verify    # vendored dependency provenance check
 - App bind state/logs: `~/.codex/multi-auth/app-bind/`.
 - Prompt templates sync from Codex CLI GitHub releases with ETag caching.
 - Historical audit evidence under `docs/audits/evidence/` is snapshot evidence, not current architecture guidance.
-

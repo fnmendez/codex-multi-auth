@@ -84,7 +84,7 @@ By default, under `~/.codex/multi-auth`. Project-scoped account pools can also l
 
 ## How do I force one account for a single Codex run?
 
-Use the wrapper force-pin (ephemeral; does not change the persisted `switch` pin):
+Use the wrapper force-pin (ephemeral; does not change machine-wide active state):
 
 ```bash
 codex-multi-auth-codex --account 2 exec "…"

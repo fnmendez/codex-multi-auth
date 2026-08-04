@@ -5,10 +5,7 @@ import {
 	normalizeQuotaAccountId,
 	normalizeQuotaEmail,
 } from "../quota-readiness.js";
-import {
-	type QuotaCacheData,
-	type QuotaCacheEntry,
-} from "../quota-cache.js";
+import { type QuotaCacheData, type QuotaCacheEntry } from "../quota-cache.js";
 import type { CodexQuotaSnapshot } from "../quota-probe.js";
 import {
 	DEFAULT_MODEL,
@@ -126,6 +123,14 @@ export function updateQuotaCacheForAccount(
 		accountId !== null && hasUniqueQuotaAccountId(accounts, account);
 	if (hasUniqueAccountId) {
 		cache.byAccountId[accountId] = nextEntry;
+		if (cache.deletedAtByAccountId) {
+			delete cache.deletedAtByAccountId[accountId];
+		}
+		changed = true;
+	} else if (accountId && cache.byAccountId[accountId]) {
+		delete cache.byAccountId[accountId];
+		cache.deletedAtByAccountId = cache.deletedAtByAccountId ?? {};
+		cache.deletedAtByAccountId[accountId] = Date.now();
 		changed = true;
 	}
 	const email = normalizeQuotaEmail(account.email);
@@ -135,9 +140,12 @@ export function updateQuotaCacheForAccount(
 		!hasUniqueAccountId
 	) {
 		cache.byEmail[email] = nextEntry;
+		if (cache.deletedAtByEmail) delete cache.deletedAtByEmail[email];
 		changed = true;
 	} else if (email && cache.byEmail[email]) {
 		delete cache.byEmail[email];
+		cache.deletedAtByEmail = cache.deletedAtByEmail ?? {};
+		cache.deletedAtByEmail[email] = Date.now();
 		changed = true;
 	}
 	return changed;
@@ -149,6 +157,12 @@ export function cloneQuotaCacheData(cache: QuotaCacheData): QuotaCacheData {
 	return {
 		byAccountId: { ...cache.byAccountId },
 		byEmail: { ...cache.byEmail },
+		...(cache.deletedAtByAccountId
+			? { deletedAtByAccountId: { ...cache.deletedAtByAccountId } }
+			: {}),
+		...(cache.deletedAtByEmail
+			? { deletedAtByEmail: { ...cache.deletedAtByEmail } }
+			: {}),
 	};
 }
 
@@ -171,5 +185,7 @@ export function pruneUnsafeQuotaEmailCacheEntry(
 		return false;
 	}
 	delete cache.byEmail[normalizedEmail];
+	cache.deletedAtByEmail = cache.deletedAtByEmail ?? {};
+	cache.deletedAtByEmail[normalizedEmail] = Date.now();
 	return true;
 }

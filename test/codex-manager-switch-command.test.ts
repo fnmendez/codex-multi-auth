@@ -37,6 +37,12 @@ function createDeps(
 			synced: true,
 			wasDisabled: false,
 		})),
+		persistAndSyncSelectedAccountByIdentity: vi.fn(async () => ({
+			synced: true,
+			wasDisabled: false,
+			targetIndex: 1,
+			account: createStorage().accounts[1]!,
+		})),
 		logError: vi.fn(),
 		logWarn: vi.fn(),
 		logInfo: vi.fn(),
@@ -95,14 +101,46 @@ describe("runSwitchCommand", () => {
 			targetIndex: 1,
 			parsed: 2,
 			switchReason: "manual",
-			setPin: true,
+			clearPin: true,
 			bumpAffinityGeneration: true,
 		});
 		expect(deps.logWarn).toHaveBeenCalledWith(
 			"Switched account 2 locally, but Codex auth sync did not complete. Multi-auth routing will still use this account.",
 		);
 		expect(deps.logInfo).toHaveBeenCalledWith(
-			"Switched to account 2: Account 2 (two@example.com) (re-enabled) (pinned for runtime routing)",
+			"Switched to account 2: Account 2 (two@example.com) (re-enabled) (auto rotation remains enabled)",
 		);
+	});
+
+	it("delegates stable identities to the transactional switch capability", async () => {
+		const deps = createDeps();
+
+		const result = await runSwitchCommand(
+			["--identity", "two@example.com"],
+			deps,
+		);
+
+		expect(result).toBe(0);
+		expect(
+			deps.persistAndSyncSelectedAccountByIdentity,
+		).toHaveBeenCalledExactlyOnceWith("two@example.com");
+		expect(deps.persistAndSyncSelectedAccount).not.toHaveBeenCalled();
+		expect(deps.logInfo).toHaveBeenCalledWith(
+			"Switched to account 2: Account 2 (two@example.com) (auto rotation remains enabled)",
+		);
+	});
+
+	it("fails closed when the stable identity is unavailable after reload", async () => {
+		const deps = createDeps({
+			persistAndSyncSelectedAccountByIdentity: vi.fn(async () => null),
+		});
+
+		const result = await runSwitchCommand(["--identity", "acc_missing"], deps);
+
+		expect(result).toBe(1);
+		expect(deps.logError).toHaveBeenCalledWith(
+			"Account identity is unavailable or ambiguous.",
+		);
+		expect(deps.persistAndSyncSelectedAccount).not.toHaveBeenCalled();
 	});
 });

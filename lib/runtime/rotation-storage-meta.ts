@@ -36,11 +36,13 @@ interface StorageMetaSnapshot {
 	contentHash: string;
 	pinnedAccountIndex: number | null;
 	affinityGeneration: number;
+	activeIndex: number | null;
 }
 
 export interface StorageMeta {
 	pinnedAccountIndex: number | null;
 	affinityGeneration: number;
+	activeIndex: number | null;
 }
 
 // Keyed by absolute storage path so multiple proxy instances and concurrent
@@ -68,6 +70,7 @@ function metaFromSnapshot(snapshot: StorageMetaSnapshot): StorageMeta {
 	return {
 		pinnedAccountIndex: snapshot.pinnedAccountIndex,
 		affinityGeneration: snapshot.affinityGeneration,
+		activeIndex: snapshot.activeIndex,
 	};
 }
 
@@ -91,7 +94,7 @@ export function readStorageMetaFromDisk(
 ): StorageMeta {
 	if (!existsSync(storagePath)) {
 		STORAGE_META_CACHE.delete(storagePath);
-		return { pinnedAccountIndex: null, affinityGeneration: 0 };
+		return { pinnedAccountIndex: null, affinityGeneration: 0, activeIndex: null };
 	}
 	try {
 		// mtime+size short-circuit (L3): when neither has changed since the last
@@ -130,6 +133,7 @@ export function readStorageMetaFromDisk(
 		const parsed = JSON.parse(bytes.toString("utf8")) as {
 			pinnedAccountIndex?: unknown;
 			affinityGeneration?: unknown;
+			activeIndex?: unknown;
 		};
 		// Validate exactly like readPinAndGenFromDisk / the loader / the zod schema:
 		// a non-integer or negative pin is rejected (null), never truncated. This is
@@ -149,15 +153,23 @@ export function readStorageMetaFromDisk(
 			parsed.affinityGeneration >= 0
 				? parsed.affinityGeneration
 				: 0;
+		const activeIndex =
+			typeof parsed.activeIndex === "number" &&
+			Number.isFinite(parsed.activeIndex) &&
+			Number.isInteger(parsed.activeIndex) &&
+			parsed.activeIndex >= 0
+				? parsed.activeIndex
+				: null;
 		const snapshot: StorageMetaSnapshot = {
 			mtimeMs: stats.mtimeMs,
 			size: stats.size,
 			contentHash,
 			pinnedAccountIndex,
 			affinityGeneration,
+			activeIndex,
 		};
 		STORAGE_META_CACHE.set(storagePath, snapshot);
-		return { pinnedAccountIndex, affinityGeneration };
+		return { pinnedAccountIndex, affinityGeneration, activeIndex };
 	} catch (error) {
 		// On any failure, prefer the last good snapshot for this path so we
 		// don't blow away affinity unnecessarily. Defensive: even non-transient
@@ -169,7 +181,7 @@ export function readStorageMetaFromDisk(
 		if (cached) {
 			return metaFromSnapshot(cached);
 		}
-		return { pinnedAccountIndex: null, affinityGeneration: 0 };
+		return { pinnedAccountIndex: null, affinityGeneration: 0, activeIndex: null };
 	}
 }
 

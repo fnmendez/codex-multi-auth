@@ -11,8 +11,9 @@ User-facing capability map for Codex CLI multi-account OAuth, account switching,
 | Multi-account dashboard login | Add and manage multiple OAuth identities from one terminal flow | `codex-multi-auth login` |
 | Onboarding backup restore | Restores the latest named backup or lets you choose a named backup when a fresh install or empty pool needs saved accounts | `codex-multi-auth login` |
 | Account dedupe and identity normalization | Avoid duplicate saved account rows | login flow |
-| Explicit active-account switching | Persist a manual pin by index instead of relying on hidden state | `codex-multi-auth switch <index>` |
-| Clear manual pin | Drop the persisted pin so hybrid rotation resumes | `codex-multi-auth unpin` |
+| Explicit active-account switching | Make an account active machine-wide while automatic rotation remains enabled | `codex-multi-auth switch <index>` |
+| Stable operator switching | Resolve an account id or email inside the same storage transaction that changes the active account | `codex-multi-auth switch --identity <account-id\|email>` |
+| Clear legacy manual pin | Remove a persisted pin created by an older version | `codex-multi-auth unpin` |
 | Workspace selection | List or set personal vs business/team workspaces under one account | `codex-multi-auth workspace <account> [workspace]` |
 | Fast and deep health checks | See whether the current pool is usable before a coding session, including when each quota window resets | `codex-multi-auth check` |
 | Flagged-account verification and restore | Recover accounts sidelined during prior failures | `codex-multi-auth verify-flagged` |
@@ -41,7 +42,7 @@ Runtime rotation is part of the current architecture. It is default-on and local
 | Local Responses proxy | Routes forwarded official Codex Responses/model traffic through a loopback provider named `codex-multi-auth-runtime-proxy` | `codex-multi-auth rotation status` |
 | Per-request account rotation | Moves to another managed account on quota, auth refresh, network, or server failure before streaming response bytes | runtime proxy |
 | Runtime policy gate | Applies pause/drain, budgets, routing profiles, and capability checks via `evaluateRuntimePolicy` before selection | runtime proxy |
-| Per-invocation account force-pin | Forces one account for a single wrapper session (ephemeral, fail-hard; never touches the persisted `switch` pin) | `codex-multi-auth-codex --account <index\|email\|id>` |
+| Per-invocation account force-pin | Forces one account for a single wrapper session (ephemeral and fail-hard; never changes machine-wide active state) | `codex-multi-auth-codex --account <index\|email\|id>` |
 | Shadow `CODEX_HOME` launch | Keeps temporary provider config isolated from normal official Codex state for wrapper-launched CLI sessions | `codex-multi-auth-codex` / `mcodex` |
 | Runtime status telemetry | Shows setting state, app helper state, app bind state, account waits, cooldowns, and last-account proxy metadata | `codex-multi-auth rotation status` |
 | Reversible desktop app bind | Lets packaged Codex app launches use the same local router without patching official app files | `codex-multi-auth rotation bind-app` |

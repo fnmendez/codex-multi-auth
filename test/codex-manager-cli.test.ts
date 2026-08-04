@@ -3070,6 +3070,9 @@ describe("codex manager cli commands", () => {
 			expect(quotaCacheMocks.saveQuotaCache).toHaveBeenCalledWith({
 				byAccountId: {},
 				byEmail: {},
+				deletedAtByEmail: {
+					"owner@example.com": expect.any(Number),
+				},
 			});
 			expect(storageMocks.saveAccounts).toHaveBeenCalledTimes(1);
 			expect(storageMocks.saveAccounts.mock.calls[0]?.[0]?.accounts?.[0]?.email).toBe(
@@ -3232,7 +3235,17 @@ describe("codex manager cli commands", () => {
 						},
 					},
 				},
+				deletedAtByEmail: {
+					"alpha@example.com": expect.any(Number),
+				},
 			});
+			const savedCache = quotaCacheMocks.saveQuotaCache.mock.calls[0]?.[0];
+			expect(savedCache?.deletedAtByEmail?.["alpha@example.com"]).toBe(
+				savedCache?.byEmail["owner@example.com"]?.updatedAt,
+			);
+			expect(savedCache?.byEmail["beta@example.com"]?.updatedAt).toBe(
+				savedCache?.byEmail["owner@example.com"]?.updatedAt,
+			);
 		} finally {
 			extractAccountIdMock.mockReset();
 			extractAccountIdMock.mockImplementation(() => "acc_test");
@@ -7891,6 +7904,7 @@ describe("codex manager cli commands", () => {
 						updatedAt: expect.any(Number),
 						status: 200,
 						model: "gpt-5-codex",
+						planType: undefined,
 						primary: {
 							usedPercent: 20,
 							windowMinutes: 300,
@@ -7904,7 +7918,14 @@ describe("codex manager cli commands", () => {
 					},
 				},
 				byEmail: {},
+				deletedAtByEmail: {
+					"owner@example.com": expect.any(Number),
+				},
 			});
+			const savedCache = quotaCacheMocks.saveQuotaCache.mock.calls[0]?.[0];
+			expect(savedCache?.deletedAtByEmail?.["owner@example.com"]).toBe(
+				savedCache?.byAccountId["workspace-alpha"]?.updatedAt,
+			);
 		} finally {
 			extractAccountIdMock.mockReset();
 			extractAccountIdMock.mockImplementation(() => "acc_test");
@@ -12007,6 +12028,9 @@ describe("codex manager cli commands", () => {
 		expect(quotaCacheMocks.saveQuotaCache).toHaveBeenCalledWith({
 			byAccountId: {},
 			byEmail: {},
+			deletedAtByEmail: {
+				"owner@example.com": expect.any(Number),
+			},
 		});
 		expect(storageMocks.saveAccounts).toHaveBeenCalledTimes(1);
 		expect(storageMocks.saveAccounts.mock.calls[0]?.[0]?.accounts?.[0]?.email).toBe(
@@ -12170,7 +12194,17 @@ describe("codex manager cli commands", () => {
 						},
 					},
 				},
+				deletedAtByEmail: {
+					"alpha@example.com": expect.any(Number),
+				},
 			});
+			const savedCache = quotaCacheMocks.saveQuotaCache.mock.calls[0]?.[0];
+			expect(savedCache?.deletedAtByEmail?.["alpha@example.com"]).toBe(
+				savedCache?.byEmail["owner@example.com"]?.updatedAt,
+			);
+			expect(savedCache?.byEmail["beta@example.com"]?.updatedAt).toBe(
+				savedCache?.byEmail["owner@example.com"]?.updatedAt,
+			);
 
 			const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as {
 				reports: Array<{ outcome: string }>;
@@ -12337,7 +12371,17 @@ describe("codex manager cli commands", () => {
 				},
 			},
 			byEmail: {},
+			deletedAtByEmail: {
+				"owner@example.com": expect.any(Number),
+			},
 		});
+		const savedCache = quotaCacheMocks.saveQuotaCache.mock.calls[0]?.[0];
+		expect(savedCache?.deletedAtByEmail?.["owner@example.com"]).toBe(
+			savedCache?.byAccountId["workspace-alpha"]?.updatedAt,
+		);
+		expect(savedCache?.byAccountId["workspace-beta"]?.updatedAt).toBe(
+			savedCache?.byAccountId["workspace-alpha"]?.updatedAt,
+		);
 		expect(storageMocks.saveAccounts).toHaveBeenCalledTimes(1);
 		expect(storageMocks.saveAccounts.mock.calls[0]?.[0]?.accounts?.[0]?.accountId).toBe(
 			"workspace-alpha",

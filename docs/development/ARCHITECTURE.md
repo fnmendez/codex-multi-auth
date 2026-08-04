@@ -108,7 +108,7 @@ Codex or ChatGPT-backed request flow
 | Account manager | `lib/codex-manager.ts`, `lib/codex-manager/commands/`, `lib/accounts.ts` | Dashboard actions, account selection, health operations, repair commands |
 | Manager command surface | `lib/codex-manager/commands/*` | Focused modules: `account`, `best`, `bridge`, `budget`, `check`, `config-explain`, `debug-bundle`, `forecast`, `history`, `init-config`, `integrations`, `models`, `monitor`, `report`, `rotation`, `status`, `switch`, `uninstall`, `unpin`, `usage`, `verify`, `why-selected`, `workspace` (plus repair helpers in `repair-commands.ts`) |
 | Runtime rotation proxy | `lib/runtime-rotation-proxy.ts`, `lib/runtime-constants.ts`, `lib/runtime/config-toml.ts` | Loopback Responses/model proxy, provider config rewrite, local client auth, rotation/failover |
-| Account selection runtime | `lib/runtime/rotation-account-selection.ts`, `lib/rotation.ts`, `lib/accounts.ts` | Pin → sequential/affinity → hybrid → scan selection order |
+| Account selection runtime | `lib/runtime/rotation-account-selection.ts`, `lib/rotation.ts`, `lib/accounts.ts` | Pin → strategy-specific staged/sequential/hybrid path → scan fallback |
 | Shadow Codex home | `scripts/codex.js` | Temporary provider config, state copy, sync-back, stale lock cleanup |
 | Codex app bind | `lib/runtime/app-bind.ts`, `scripts/codex-app-router.js` | Persistent localhost router, config backup/restore, startup entry |
 | App launcher helper | `scripts/codex-app-launcher.js` | User-level Windows shortcut/taskbar routing and macOS wrapper app helper |
@@ -137,12 +137,13 @@ Codex or ChatGPT-backed request flow
 
 Runtime proxy account selection is implemented in `lib/runtime/rotation-account-selection.ts` (`chooseAccount`). Order of precedence:
 
-1. **Pin** — manual pin from `codex-multi-auth switch <index>` (persisted `pinnedAccountIndex`), or ephemeral force pin from `codex-multi-auth-codex --account` / `CODEX_MULTI_AUTH_FORCE_ACCOUNT` resolved to `CODEX_MULTI_AUTH_FORCE_ACCOUNT_INDEX`. A pin overrides every other signal. The proxy does not call `markSwitched` for a manual pin so it does not clobber the CLI pin.
-2. **Sequential \| affinity**
+1. **Pin** — a legacy persisted `pinnedAccountIndex`, or an ephemeral force pin from `codex-multi-auth-codex --account` / `CODEX_MULTI_AUTH_FORCE_ACCOUNT` resolved to `CODEX_MULTI_AUTH_FORCE_ACCOUNT_INDEX`. A pin overrides every other signal. Current `switch` commands clear legacy pins and set the global active account; only `--account` creates a new ephemeral pin.
+2. **Staged** — when `schedulingStrategy === "staged"`, route through the global active account and advance through the 90%, 95%, 98%, and 100% quota ceilings; session affinity and hybrid scoring are skipped.
+3. **Sequential \| affinity**
    - When `schedulingStrategy === "sequential"` (drain-first): stick to the active account until it is fully exhausted, then scan forward; **session affinity is skipped** so all new requests follow the single active account.
    - Otherwise, if session affinity is enabled and a preferred account exists for the session key, use that account when it is still eligible.
-3. **Hybrid** — weighted health + token-bucket + freshness selection (`selectHybridAccount` / `getCurrentOrNextForFamilyHybrid`), including optional PID offset and policy score boosts.
-4. **Scan** — linear pool walk for the next eligible account (not already attempted, not policy-blocked, not rate-limited / cooling down / circuit-open). Sequential mode uses this fallback without advancing the drain-first active pointer unless true exhaustion occurred.
+4. **Hybrid** — weighted health + token-bucket + freshness selection (`selectHybridAccount` / `getCurrentOrNextForFamilyHybrid`), including optional PID offset and policy score boosts.
+5. **Scan** — linear pool walk for the next eligible account (not already attempted, not policy-blocked, not rate-limited / cooling down / circuit-open). Sequential mode uses this fallback without advancing the drain-first active pointer unless true exhaustion occurred.
 
 Policy evaluation (`lib/policy/runtime-policy.ts`) can block paused/drained accounts, apply tag/model routing-profile constraints, apply score boosts, and soft-block requests that exceed budget guards before selection proceeds.
 
@@ -242,7 +243,7 @@ Official Codex-owned files remain under `~/.codex`, including `auth.json`, `acco
 4. **Reversible app bind** — packaged app bind edits user `config.toml` + startup metadata only; official app binaries are never patched; disable/unbind restores the backup.
 5. **OAuth stays local** — callback server binds port `1455` on loopback; PKCE tokens land in local storage under the multi-auth root.
 6. **Usage ledger redaction** — ledger rows store hashed identity fields and request metadata, not prompts, auth headers, or raw emails.
-7. **Ephemeral force-account pins** — `--account` / `CODEX_MULTI_AUTH_FORCE_ACCOUNT` never mutate the persisted switch pin and fail hard when the proxy is disabled or the target is unavailable.
+7. **Ephemeral force-account pins** — `--account` / `CODEX_MULTI_AUTH_FORCE_ACCOUNT` never mutate machine-wide active state and fail hard when the proxy is disabled or the target is unavailable.
 8. **Budget guards are soft under concurrency** — evaluations read a pre-request ledger snapshot; concurrent requests may briefly overshoot. This is intentional (best-effort, not a hard distributed quota).
 9. **First-run marker is not a secret** — it only records that durable-install self-heal ran; opt-out via env remains available.
 
@@ -271,7 +272,7 @@ Official Codex-owned files remain under `~/.codex`, including `auth.json`, `acco
 9. Settings Q hotkey = cancel without save; theme live-preview restores baseline on cancel.
 10. Email dedup is case-insensitive via `normalizeEmailKey()` (trim + lowercase).
 11. Windows filesystem operations use retry helpers for transient `EBUSY`/`EPERM`/`ENOTEMPTY` behavior where lock-prone paths are touched.
-12. Account selection order remains pin → sequential|affinity → hybrid → scan unless a release intentionally changes that contract.
+12. Account selection order remains pin → strategy-specific staged/sequential/hybrid path → scan fallback unless a release intentionally changes that contract.
 13. `mcodex` is a convenience launcher only; it must not reimplement account-manager or Codex command logic.
 
 * * *

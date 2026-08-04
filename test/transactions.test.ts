@@ -1,13 +1,127 @@
 import { describe, expect, it, vi } from "vitest";
+import { promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	getTransactionSnapshotState,
 	withAccountAndFlaggedStorageTransaction,
 	withAccountStorageTransaction,
+	withStorageFileLock,
 } from "../lib/storage/transactions.js";
 import { cloneAccountStorageForPersistence } from "../lib/storage/account-persistence.js";
 import type { AccountStorageV3 } from "../lib/storage.js";
+import { removeWithRetry } from "./helpers/remove-with-retry.js";
 
 describe("storage transaction helpers", () => {
+	it("serializes independent process-style mutations with a filesystem lock", async () => {
+		const directory = await fs.mkdtemp(join(tmpdir(), "account-storage-lock-"));
+		const storagePath = join(directory, "accounts.json");
+		const order: string[] = [];
+		let releaseFirst: (() => void) | undefined;
+		const firstGate = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		try {
+			const first = withStorageFileLock(storagePath, async () => {
+				order.push("first-start");
+				await firstGate;
+				order.push("first-end");
+			});
+			while (!order.includes("first-start")) {
+				await new Promise((resolve) => setTimeout(resolve, 1));
+			}
+			const second = withStorageFileLock(storagePath, async () => {
+				order.push("second-start");
+			});
+			await new Promise((resolve) => setTimeout(resolve, 30));
+			expect(order).toEqual(["first-start"]);
+			releaseFirst?.();
+			await Promise.all([first, second]);
+			expect(order).toEqual(["first-start", "first-end", "second-start"]);
+		} finally {
+			await removeWithRetry(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("does not retire an old lock while its owner process is alive", async () => {
+		const directory = await fs.mkdtemp(join(tmpdir(), "account-storage-lock-"));
+		const storagePath = join(directory, "accounts.json");
+		const lockPath = `${storagePath}.mutation.lock`;
+		await fs.writeFile(lockPath, `${process.pid}:foreign-owner\n`, {
+			mode: 0o600,
+		});
+		const oldTime = new Date(Date.now() - 60_000);
+		await fs.utimes(lockPath, oldTime, oldTime);
+		try {
+			await expect(
+				withStorageFileLock(storagePath, async () => undefined, {
+					waitMs: 40,
+					staleMs: 10,
+				}),
+			).rejects.toThrow("Timed out acquiring account storage mutation lock");
+			await expect(fs.readFile(lockPath, "utf8")).resolves.toContain(
+				"foreign-owner",
+			);
+		} finally {
+			await removeWithRetry(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("retires a live-pid lock left by an earlier boot", async () => {
+		const directory = await fs.mkdtemp(join(tmpdir(), "account-storage-lock-"));
+		const storagePath = join(directory, "accounts.json");
+		const lockPath = `${storagePath}.mutation.lock`;
+		await fs.writeFile(lockPath, `${process.pid}:previous-boot\n`, {
+			mode: 0o600,
+		});
+		await fs.utimes(lockPath, new Date(0), new Date(0));
+		let entered = false;
+		try {
+			await withStorageFileLock(storagePath, async () => {
+				entered = true;
+			});
+			expect(entered).toBe(true);
+			await expect(fs.stat(lockPath)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			await removeWithRetry(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("never replaces a third-party lock while restoring a displaced owner", async () => {
+		const directory = await fs.mkdtemp(join(tmpdir(), "account-storage-lock-"));
+		const storagePath = join(directory, "accounts.json");
+		const lockPath = `${storagePath}.mutation.lock`;
+		await fs.writeFile(lockPath, "999999999:stale-owner\n", { mode: 0o600 });
+		const oldTime = new Date(Date.now() - 60_000);
+		await fs.utimes(lockPath, oldTime, oldTime);
+		const realRename = fs.rename.bind(fs);
+		const renameSpy = vi.spyOn(fs, "rename");
+		let injected = false;
+		renameSpy.mockImplementation(async (source, destination) => {
+			if (!injected && String(source) === lockPath) {
+				injected = true;
+				await fs.writeFile(lockPath, `${process.pid}:displaced-owner\n`);
+				await realRename(source, destination);
+				await fs.writeFile(lockPath, `${process.pid}:third-owner\n`);
+				return;
+			}
+			await realRename(source, destination);
+		});
+		try {
+			await expect(
+				withStorageFileLock(storagePath, async () => undefined, {
+					waitMs: 40,
+					staleMs: 10,
+				}),
+			).rejects.toThrow("Timed out acquiring account storage mutation lock");
+			await expect(fs.readFile(lockPath, "utf8")).resolves.toBe(
+				`${process.pid}:third-owner\n`,
+			);
+		} finally {
+			renameSpy.mockRestore();
+			await removeWithRetry(directory, { recursive: true, force: true });
+		}
+	});
 	it("runs account transaction with current snapshot and persist callback", async () => {
 		const saved: unknown[] = [];
 		const result = await withAccountStorageTransaction(

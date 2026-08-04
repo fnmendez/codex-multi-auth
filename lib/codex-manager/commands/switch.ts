@@ -14,10 +14,20 @@ type PersistAndSyncSelectedAccount = (params: {
 	bumpAffinityGeneration?: boolean;
 }) => Promise<{ synced: boolean; wasDisabled: boolean }>;
 
+type PersistAndSyncSelectedAccountByIdentity = (
+	identity: string,
+) => Promise<{
+	synced: boolean;
+	wasDisabled: boolean;
+	targetIndex: number;
+	account: AccountStorageV3["accounts"][number];
+} | null>;
+
 export interface SwitchCommandDeps {
 	setStoragePath: (path: string | null) => void;
 	loadAccounts: () => Promise<LoadedStorage>;
 	persistAndSyncSelectedAccount: PersistAndSyncSelectedAccount;
+	persistAndSyncSelectedAccountByIdentity?: PersistAndSyncSelectedAccountByIdentity;
 	logError?: (message: string) => void;
 	logWarn?: (message: string) => void;
 	logInfo?: (message: string) => void;
@@ -34,6 +44,36 @@ export async function runSwitchCommand(
 			"Missing index. Usage: codex-multi-auth switch <index>",
 		);
 		return 1;
+	}
+	if (indexArg === "--identity") {
+		const identity = args[1]?.trim();
+		if (!identity || args.length !== 2) {
+			(deps.logError ?? console.error)(
+				"Missing identity. Usage: codex-multi-auth switch --identity <account-id|email>",
+			);
+			return 1;
+		}
+		if (!deps.persistAndSyncSelectedAccountByIdentity) {
+			(deps.logError ?? console.error)("Identity switching is unavailable.");
+			return 1;
+		}
+		const result = await deps.persistAndSyncSelectedAccountByIdentity(identity);
+		if (!result) {
+			(deps.logError ?? console.error)(
+				"Account identity is unavailable or ambiguous.",
+			);
+			return 1;
+		}
+		const parsed = result.targetIndex + 1;
+		if (!result.synced) {
+			(deps.logWarn ?? console.warn)(
+				`Switched account ${parsed} locally, but Codex auth sync did not complete. Multi-auth routing will still use this account.`,
+			);
+		}
+		(deps.logInfo ?? console.log)(
+			`Switched to account ${parsed}: ${formatAccountLabel(result.account, result.targetIndex)}${result.wasDisabled ? " (re-enabled)" : ""} (auto rotation remains enabled)`,
+		);
+		return 0;
 	}
 
 	// Require a plain positive integer. Number.parseInt would silently truncate
@@ -74,7 +114,7 @@ export async function runSwitchCommand(
 		targetIndex,
 		parsed,
 		switchReason: "manual",
-		setPin: true,
+		clearPin: true,
 		bumpAffinityGeneration: true,
 	});
 
@@ -85,7 +125,7 @@ export async function runSwitchCommand(
 	}
 
 	(deps.logInfo ?? console.log)(
-		`Switched to account ${parsed}: ${formatAccountLabel(account, targetIndex)}${wasDisabled ? " (re-enabled)" : ""} (pinned for runtime routing)`,
+		`Switched to account ${parsed}: ${formatAccountLabel(account, targetIndex)}${wasDisabled ? " (re-enabled)" : ""} (auto rotation remains enabled)`,
 	);
 	return 0;
 }

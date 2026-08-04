@@ -7,6 +7,7 @@ import {
 	startRuntimeRotationProxy,
 	buildTokenInvalidationBody,
 	chooseAccount,
+	loadStagedUsageByAccount,
 	normalizeForcedAccountIndex,
 	type RuntimeRotationProxyServer,
 } from "../lib/runtime-rotation-proxy.js";
@@ -21,6 +22,11 @@ import * as runtimePolicy from "../lib/policy/runtime-policy.js";
 import { resetRefreshQueue } from "../lib/refresh-queue.js";
 import { resetTrackers } from "../lib/rotation.js";
 import type { AccountStorageV3 } from "../lib/storage.js";
+import {
+	flushQuotaCacheWrites,
+	loadQuotaCache,
+	saveQuotaCache,
+} from "../lib/quota-cache.js";
 
 const {
 	refreshAccessTokenMock,
@@ -1331,6 +1337,65 @@ describe("runtime rotation proxy", () => {
 		}
 	});
 
+	it("does not overwrite a manual switch after an earlier runtime response", async () => {
+		const now = Date.now();
+		const storage = createStorage(now, 2);
+		storage.affinityGeneration = 4;
+		let diskStorage = structuredClone(storage);
+		withAccountStorageTransactionMock.mockImplementation(async (handler) =>
+			handler(structuredClone(diskStorage), async (next: AccountStorageV3) => {
+				diskStorage = structuredClone(next);
+			}),
+		);
+		const accountManager = new AccountManager(undefined, storage);
+		let mirroredAccountIndex = 0;
+		const syncSpy = vi
+			.spyOn(accountManager, "syncCodexCliActiveSelectionForIndex")
+			.mockImplementation(async (index) => {
+				mirroredAccountIndex = index;
+			});
+		let signalUpstreamStarted: (() => void) | undefined;
+		const upstreamStarted = new Promise<void>((resolve) => {
+			signalUpstreamStarted = resolve;
+		});
+		let releaseUpstream: (() => void) | undefined;
+		const upstreamGate = new Promise<void>((resolve) => {
+			releaseUpstream = resolve;
+		});
+		const { calls, fetchImpl } = createRecordingFetch(async () => {
+			signalUpstreamStarted?.();
+			await upstreamGate;
+			return textEventStream("data: served\n\n");
+		});
+		const proxy = await startProxy({ accountManager, fetchImpl });
+
+		try {
+			const pendingResponse = postResponses(proxy, {
+				model: "gpt-5-codex",
+				stream: true,
+			});
+			await upstreamStarted;
+			expect(calls[0]?.headers.get(OPENAI_HEADERS.ACCOUNT_ID)).toBe("acc_1");
+
+			// Model the identity-based manual switch as one serialized mutation:
+			// storage + affinity generation first, then the official Codex mirror.
+			diskStorage.activeIndex = 1;
+			diskStorage.activeIndexByFamily = { codex: 1 };
+			diskStorage.affinityGeneration = 5;
+			mirroredAccountIndex = 1;
+
+			releaseUpstream?.();
+			const response = await pendingResponse;
+			expect(response.status).toBe(HTTP_STATUS.OK);
+			expect(await response.text()).toBe("data: served\n\n");
+
+			expect(mirroredAccountIndex).toBe(1);
+			expect(syncSpy).not.toHaveBeenCalledWith(0);
+		} finally {
+			syncSpy.mockRestore();
+		}
+	});
+
 	it("preserves caller headers except credentials and hop-by-hop values", async () => {
 		const now = Date.now();
 		const accountManager = new AccountManager(undefined, createStorage(now));
@@ -1410,6 +1475,158 @@ describe("runtime rotation proxy", () => {
 		expect(
 			accountManager.getAccountByIndex(0)?.rateLimitResetTimes["gpt-5-codex"],
 		).toBeTypeOf("number");
+	});
+
+	it("does not turn staged quota headers into a proactive cooldown", async () => {
+		const previousStrategy = process.env.CODEX_AUTH_SCHEDULING_STRATEGY;
+		process.env.CODEX_AUTH_SCHEDULING_STRATEGY = "staged";
+		try {
+			const now = Date.now();
+			const accountManager = new AccountManager(undefined, createStorage(now));
+			const { fetchImpl } = createRecordingFetch(() =>
+				textEventStream("data: staged\n\n", {
+					"x-codex-primary-used-percent": "95",
+					"x-codex-primary-reset-after-seconds": "60",
+				}),
+			);
+			const proxy = await startProxy({ accountManager, fetchImpl });
+
+			await (
+				await postResponses(proxy, { model: "gpt-5-codex", stream: true })
+			).text();
+
+			expect(
+				accountManager.getAccountByIndex(0)?.rateLimitResetTimes[
+					"gpt-5-codex"
+				],
+			).toBeUndefined();
+		} finally {
+			if (previousStrategy === undefined) {
+				delete process.env.CODEX_AUTH_SCHEDULING_STRATEGY;
+			} else {
+				process.env.CODEX_AUTH_SCHEDULING_STRATEGY = previousStrategy;
+			}
+		}
+	});
+
+	it("uses stale peer quota as a conservative staged bound and honors resets", async () => {
+		const now = Date.now();
+		const storage = createStorage(now, 3);
+		for (const [index, account] of storage.accounts.entries()) {
+			account.accountId = `staged_reset_${index + 1}`;
+		}
+		await saveQuotaCache({
+			byAccountId: {
+				staged_reset_1: {
+					updatedAt: now,
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 90, resetAtMs: now + 60_000 },
+					secondary: {},
+				},
+				staged_reset_2: {
+					updatedAt: now - 86_400_000,
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 99, resetAtMs: now - 1 },
+					secondary: {},
+				},
+				staged_reset_3: {
+					updatedAt: now - 600_000,
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 100, windowMinutes: 5 },
+					secondary: {},
+				},
+			},
+			byEmail: {},
+		});
+		const accountManager = new AccountManager(undefined, storage);
+		const usage = await loadStagedUsageByAccount(accountManager, now, 0);
+
+		expect([...usage.entries()]).toEqual([
+			[0, 90],
+			[1, 0],
+			[2, 0],
+		]);
+	});
+
+	it("persists quota headers from a 429 before rotating", async () => {
+		const now = Date.now();
+		const storage = createStorage(now, 2);
+		storage.accounts[0]!.accountId = "quota_429_first";
+		storage.accounts[1]!.accountId = "quota_429_second";
+		const accountManager = new AccountManager(undefined, storage);
+		const { fetchImpl } = createRecordingFetch((_call, attempt) => {
+			if (attempt === 1) {
+				return new Response(JSON.stringify({ error: { code: "rate_limit" } }), {
+					status: HTTP_STATUS.TOO_MANY_REQUESTS,
+					headers: {
+						"content-type": "application/json",
+						"retry-after": "1",
+						"x-codex-primary-used-percent": "100",
+						"x-codex-primary-window-minutes": "300",
+					},
+				});
+			}
+			return textEventStream("data: recovered\n\n");
+		});
+		const proxy = await startProxy({ accountManager, fetchImpl });
+
+		const response = await postResponses(proxy, { model: "gpt-5-codex" });
+		expect(response.status).toBe(HTTP_STATUS.OK);
+		await response.text();
+		await flushQuotaCacheWrites();
+
+		const cache = await loadQuotaCache();
+		expect(cache.byAccountId.quota_429_first).toMatchObject({
+			status: HTTP_STATUS.TOO_MANY_REQUESTS,
+			primary: { usedPercent: 100, windowMinutes: 300 },
+		});
+	});
+
+	it("does not reuse a shared account-id quota entry across distinct accounts", async () => {
+		const now = Date.now();
+		const storage = createStorage(now, 2);
+		storage.accounts[0]!.accountId = "shared_quota_identity";
+		storage.accounts[0]!.email = "shared-alpha@example.com";
+		storage.accounts[1]!.accountId = "shared_quota_identity";
+		storage.accounts[1]!.email = "shared-beta@example.com";
+		await saveQuotaCache({
+			byAccountId: {
+				shared_quota_identity: {
+					updatedAt: now,
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 99 },
+					secondary: {},
+				},
+			},
+			byEmail: {
+				"shared-alpha@example.com": {
+					updatedAt: now,
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 20 },
+					secondary: {},
+				},
+				"shared-beta@example.com": {
+					updatedAt: now,
+					status: 200,
+					model: "gpt-5-codex",
+					primary: { usedPercent: 30 },
+					secondary: {},
+				},
+			},
+		});
+		const accountManager = new AccountManager(undefined, storage);
+
+		const usage = await loadStagedUsageByAccount(accountManager, now, 0);
+
+		expect([...usage.entries()]).toEqual([
+			[0, 20],
+			[1, 30],
+		]);
 	});
 
 	it("pins repeated session requests to the first served account", async () => {

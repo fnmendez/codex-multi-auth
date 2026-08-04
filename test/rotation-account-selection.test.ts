@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountManager } from "../lib/accounts.js";
 import type { RuntimePolicyDecision } from "../lib/policy/runtime-policy.js";
-import { chooseAccount } from "../lib/runtime/rotation-account-selection.js";
+import {
+	chooseAccount,
+	getStagedCeiling,
+} from "../lib/runtime/rotation-account-selection.js";
 import { SessionAffinityStore } from "../lib/session-affinity.js";
 import type { AccountMetadataV3, AccountStorageV3 } from "../lib/storage.js";
 
@@ -362,5 +365,136 @@ describe("chooseAccount sequential mode (issue #509)", () => {
 		expect(selected?.index).toBe(1);
 		expect(markSwitched).not.toHaveBeenCalled();
 		expect(skipReasons.get(0)).toBe("already-attempted");
+	});
+});
+
+describe("chooseAccount staged global mode", () => {
+	it.each([
+		[new Map([[0, 89], [1, 90]]), 90],
+		[new Map([[0, 90], [1, 94]]), 95],
+		[new Map([[0, 95], [1, 97]]), 98],
+		[new Map([[0, 98], [1, 99]]), 100],
+	] as const)("uses the exact 90/95/98/100 ladder", (usageByAccount, expected) => {
+		const accountManager = manager(2);
+		expect(
+			getStagedCeiling({
+				accountManager,
+				family: FAMILY,
+				model: null,
+				policy: null,
+				usageByAccount,
+			}),
+		).toBe(expected);
+	});
+
+	it("keeps the machine-wide active account below the current ceiling", () => {
+		const accountManager = manager();
+		const store = new SessionAffinityStore();
+		store.remember("sess-1", 2, NOW);
+
+		const selected = chooseAccount({
+			...baseParams(accountManager),
+			sessionAffinityStore: store,
+			sessionKey: "sess-1",
+			schedulingStrategy: "staged",
+			globalActiveIndex: 0,
+			stagedUsageByAccount: new Map([
+				[0, 89],
+				[1, 10],
+				[2, 20],
+			]),
+		});
+
+		expect(selected?.index).toBe(0);
+	});
+
+	it("reconciles a stale in-memory cursor when disk already names the winner", () => {
+		const accountManager = manager();
+		expect(accountManager.getCurrentAccountForFamily("gpt-5.1")?.index).toBe(0);
+
+		const selected = chooseAccount({
+			...baseParams(accountManager),
+			schedulingStrategy: "staged",
+			globalActiveIndex: 1,
+			stagedUsageByAccount: new Map([
+				[0, 10],
+				[1, 20],
+				[2, 30],
+			]),
+		});
+
+		expect(selected?.index).toBe(1);
+		expect(accountManager.getCurrentAccountForFamily("gpt-5.1")?.index).toBe(1);
+	});
+
+	it.each([
+		[new Map([[0, 90], [1, 72], [2, 84]]), 1],
+		[new Map([[0, 95], [1, 91], [2, 94]]), 1],
+		[new Map([[0, 98], [1, 95], [2, 97]]), 1],
+		[new Map([[0, 100], [1, 98], [2, 99]]), 1],
+	] as const)(
+		"drains the next lowest-use account at each stage",
+		(stagedUsageByAccount, expectedIndex) => {
+			const accountManager = manager();
+			const selected = chooseAccount({
+				...baseParams(accountManager),
+				schedulingStrategy: "staged",
+				globalActiveIndex: 0,
+				stagedUsageByAccount,
+			});
+			expect(selected?.index).toBe(expectedIndex);
+			expect(accountManager.getCurrentAccountForFamily("gpt-5.1")?.index).toBe(
+				expectedIndex,
+			);
+		},
+	);
+
+	it("falls back to the least-used valid account after an active failure", () => {
+		const accountManager = manager();
+		const selected = chooseAccount({
+			...baseParams(accountManager),
+			attemptedIndexes: new Set([0]),
+			schedulingStrategy: "staged",
+			globalActiveIndex: 0,
+			stagedUsageByAccount: new Map([
+				[0, 40],
+				[1, 70],
+				[2, 20],
+			]),
+		});
+		expect(selected?.index).toBe(2);
+	});
+
+	it("does not let an unavailable low-usage account block stage progress", () => {
+		const accountManager = manager(3, { 2: { enabled: false } });
+		const selected = chooseAccount({
+			...baseParams(accountManager),
+			schedulingStrategy: "staged",
+			globalActiveIndex: 0,
+			stagedUsageByAccount: new Map([
+				[0, 92],
+				[1, 94],
+				[2, 10],
+			]),
+		});
+
+		expect(selected?.index).toBe(0);
+	});
+
+	it("returns no account after every routable account reaches 100%", () => {
+		const accountManager = manager(3, { 2: { enabled: false } });
+		const selected = chooseAccount({
+			...baseParams(accountManager),
+			attemptedIndexes: new Set([0]),
+			schedulingStrategy: "staged",
+			globalActiveIndex: 0,
+			stagedUsageByAccount: new Map([
+				[0, 100],
+				[1, 100],
+				[2, 10],
+			]),
+		});
+
+		expect(selected).toBeNull();
 	});
 });

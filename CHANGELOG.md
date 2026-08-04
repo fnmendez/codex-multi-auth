@@ -7,6 +7,10 @@ This repository's current stable release line is `2.x`.
 Current stable release notes live in `docs/releases/`.
 This top-level changelog preserves the foundational `0.x` milestones and points older iteration history to `docs/releases/legacy-pre-0.1-history.md`.
 
+## [2.8.0] - 2026-08-03
+
+Adds machine-wide staged account rotation at 90%, 95%, 98%, and 100%. Manual `switch` now selects the global active account while leaving automatic rotation enabled; only the invocation-scoped `--account` option remains a strict pin. Runtime quota headers refresh the sanitized cache on both desktop and headless hosts, and generation-aware reloads prevent long-running proxies from overwriting a newer manual selection. Existing retry and cooldown behavior is unchanged, including fail-closed handling for explicitly invalid refresh tokens. See [docs/releases/v2.8.0.md](docs/releases/v2.8.0.md).
+
 ## [2.7.1] - 2026-07-24
 
 A correctness release with no new features and no configuration changes — the output of a whole-repo bug hunt across the refresh lease, quota forecasting, account storage, the request pipeline, and account routing. Every fix was reproduced first and ships with a regression test that fails against 2.7.0. Two of them could silently route requests to the wrong account or stall refreshes for every process on the machine, so upgrading is recommended for multi-account setups.
