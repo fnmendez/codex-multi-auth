@@ -143,6 +143,7 @@ import {
 	isStorageLockHeld,
 	runInTransactionSnapshotContext,
 	withAccountStorageTransaction as runWithAccountStorageTransaction,
+	withStorageFileLock,
 	withStorageLock,
 } from "./storage/transactions.js";
 
@@ -168,6 +169,10 @@ const BACKUP_COPY_MAX_ATTEMPTS = 5;
 const BACKUP_COPY_BASE_DELAY_MS = 10;
 let storageBackupEnabled = true;
 let lastAccountsSaveTimestamp = 0;
+
+function withAccountStorageLock<T>(fn: () => Promise<T>): Promise<T> {
+	return withStorageLock(() => withStorageFileLock(getStoragePath(), fn));
+}
 
 type AnyAccountStorage = AccountStorageV1 | AccountStorageV3;
 
@@ -207,6 +212,7 @@ async function getAccountsBackupRecoveryCandidatesWithDiscovery(
 	);
 	const discoveredCandidates = new Set<string>();
 	const candidatePrefix = `${basename(path)}.`;
+	const mutationLockName = `${basename(path)}.mutation.lock`;
 	const knownCandidateSet = new Set(knownCandidates);
 	const directoryPath = dirname(path);
 
@@ -215,6 +221,12 @@ async function getAccountsBackupRecoveryCandidatesWithDiscovery(
 		for (const entry of entries) {
 			if (!entry.isFile()) continue;
 			if (!entry.name.startsWith(candidatePrefix)) continue;
+			if (
+				entry.name === mutationLockName ||
+				entry.name.startsWith(`${mutationLockName}.stale-`)
+			) {
+				continue;
+			}
 			if (isCacheLikeBackupArtifactName(entry.name)) continue;
 			if (entry.name.endsWith(RESET_MARKER_SUFFIX)) continue;
 			if (entry.name.endsWith(".tmp")) continue;
@@ -1346,15 +1358,27 @@ export function readAffinityGenerationFromDisk(path: string): number {
 export function readPinAndGenFromDisk(path: string): {
 	pinnedAccountIndex: number | undefined;
 	affinityGeneration: number;
+	activeIndex: number | undefined;
+	activeIndexByFamily: Record<string, number>;
+	enabledByIndex: Array<boolean | undefined>;
 } {
 	if (!existsSync(path)) {
-		return { pinnedAccountIndex: undefined, affinityGeneration: 0 };
+		return {
+			pinnedAccountIndex: undefined,
+			affinityGeneration: 0,
+			activeIndex: undefined,
+			activeIndexByFamily: {},
+			enabledByIndex: [],
+		};
 	}
 	try {
 		const bytes = readFileSync(path);
 		const parsed = JSON.parse(bytes.toString("utf8")) as {
 			pinnedAccountIndex?: unknown;
 			affinityGeneration?: unknown;
+			activeIndex?: unknown;
+			activeIndexByFamily?: unknown;
+			accounts?: unknown;
 		};
 		const rawPin = parsed.pinnedAccountIndex;
 		const pinnedAccountIndex =
@@ -1372,9 +1396,40 @@ export function readPinAndGenFromDisk(path: string): {
 			rawGen >= 0
 				? rawGen
 				: 0;
-		return { pinnedAccountIndex, affinityGeneration };
+		const activeIndex =
+			typeof parsed.activeIndex === "number" &&
+			Number.isInteger(parsed.activeIndex) &&
+			parsed.activeIndex >= 0
+				? parsed.activeIndex
+				: undefined;
+		const activeIndexByFamily: Record<string, number> = {};
+		if (isRecord(parsed.activeIndexByFamily)) {
+			for (const [family, value] of Object.entries(parsed.activeIndexByFamily)) {
+				if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
+					activeIndexByFamily[family] = value;
+				}
+			}
+		}
+		const enabledByIndex = Array.isArray(parsed.accounts)
+			? parsed.accounts.map((account) =>
+					isRecord(account) && account.enabled === false ? false : undefined,
+				)
+			: [];
+		return {
+			pinnedAccountIndex,
+			affinityGeneration,
+			activeIndex,
+			activeIndexByFamily,
+			enabledByIndex,
+		};
 	} catch {
-		return { pinnedAccountIndex: undefined, affinityGeneration: 0 };
+		return {
+			pinnedAccountIndex: undefined,
+			affinityGeneration: 0,
+			activeIndex: undefined,
+			activeIndexByFamily: {},
+			enabledByIndex: [],
+		};
 	}
 }
 
@@ -1945,6 +2000,7 @@ export async function withAccountStorageTransaction<T>(
 		getStoragePath,
 		loadCurrent: () => loadAccountsInternal(saveAccountsUnlocked),
 		saveAccounts: saveAccountsUnlocked,
+		withStorageLock: withAccountStorageLock,
 	});
 }
 
@@ -1958,7 +2014,7 @@ export async function withAccountAndFlaggedStorageTransaction<T>(
 		currentFlagged: FlaggedAccountStorageV1,
 	) => Promise<T>,
 ): Promise<T> {
-	return withStorageLock(async () => {
+	return withAccountStorageLock(async () => {
 		const storagePath = getStoragePath();
 		const state = {
 			snapshot: await loadAccountsInternal(saveAccountsUnlocked),
@@ -2013,7 +2069,7 @@ export async function withFlaggedStorageTransaction<T>(
 		persist: (storage: FlaggedAccountStorageV1) => Promise<void>,
 	) => Promise<T>,
 ): Promise<T> {
-	return withStorageLock(async () => {
+	return withAccountStorageLock(async () => {
 		const current = await loadFlaggedAccounts();
 		let snapshot = cloneFlaggedStorageForPersistence(current);
 		const persist = async (storage: FlaggedAccountStorageV1): Promise<void> => {
@@ -2057,7 +2113,7 @@ export async function withFlaggedStorageTransaction<T>(
 export async function saveAccounts(storage: AccountStorageV3): Promise<void> {
 	return saveAccountsEntry({
 		storage,
-		withStorageLock,
+		withStorageLock: withAccountStorageLock,
 		saveUnlocked: saveAccountsUnlocked,
 	});
 }
@@ -2070,7 +2126,7 @@ export async function clearAccounts(): Promise<void> {
 	const path = getStoragePath();
 	return clearAccountsEntry({
 		path,
-		withStorageLock,
+		withStorageLock: withAccountStorageLock,
 		resetMarkerPath: getIntentionalResetMarkerPath(path),
 		walPath: getAccountsWalPath(path),
 		getBackupPaths: () =>
@@ -2106,7 +2162,7 @@ export async function loadFlaggedAccounts(): Promise<FlaggedAccountStorageV1> {
 				await saveFlaggedAccountsUnlocked(storage);
 				return true;
 			};
-			return isStorageLockHeld() ? recover() : withStorageLock(recover);
+			return isStorageLockHeld() ? recover() : withAccountStorageLock(recover);
 		},
 		saveFlaggedAccounts: async (storage) => {
 			// Mirror persistRecoveredBackup above: loadFlaggedAccountsState's legacy
@@ -2160,7 +2216,7 @@ export async function saveFlaggedAccounts(
 ): Promise<void> {
 	return saveFlaggedAccountsEntry({
 		storage,
-		withStorageLock,
+		withStorageLock: withAccountStorageLock,
 		saveUnlocked: saveFlaggedAccountsUnlocked,
 	});
 }
@@ -2169,7 +2225,7 @@ export async function clearFlaggedAccounts(): Promise<void> {
 	const path = getFlaggedAccountsPath();
 	return clearFlaggedAccountsEntry({
 		path,
-		withStorageLock,
+		withStorageLock: withAccountStorageLock,
 		markerPath: getIntentionalResetMarkerPath(path),
 		getBackupPaths: () =>
 			getAccountsBackupRecoveryCandidatesWithDiscovery(path),
@@ -2199,7 +2255,8 @@ export async function exportAccounts(
 		currentStoragePath,
 		transactionState: getTransactionSnapshotState(),
 		readCurrentStorageUnlocked: () => loadAccountsForExport(),
-		readCurrentStorage: () => withStorageLock(() => loadAccountsForExport()),
+		readCurrentStorage: () =>
+			withAccountStorageLock(() => loadAccountsForExport()),
 		exportAccountsToFile,
 		beforeCommit,
 		logInfo: (message, details) => {

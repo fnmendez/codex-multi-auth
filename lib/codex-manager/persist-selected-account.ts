@@ -8,10 +8,13 @@ import { MODEL_FAMILIES } from "../prompts/codex.js";
 import { queuedRefresh } from "../refresh-queue.js";
 import type { PersistedSwitchReason } from "../schemas.js";
 import {
+	type AccountMetadataV3,
 	type AccountStorageV3,
 	getStoragePath,
+	loadAccounts,
 	readAffinityGenerationFromDisk,
 	saveAccounts,
+	withAccountStorageTransaction,
 } from "../storage.js";
 import {
 	applyTokenAccountIdentity,
@@ -148,4 +151,125 @@ export async function persistAndSyncSelectedAccount({
 		...(syncIdToken ? { idToken: syncIdToken } : {}),
 	});
 	return { synced, wasDisabled };
+}
+
+export interface IdentitySelectedAccountResult {
+	synced: boolean;
+	wasDisabled: boolean;
+	targetIndex: number;
+	account: AccountMetadataV3;
+}
+
+/** Resolve a stable identity against the storage snapshot held by the mutation. */
+export async function persistAndSyncSelectedAccountByIdentity(
+	identity: string,
+): Promise<IdentitySelectedAccountResult | null> {
+	const normalizedIdentity = identity.trim();
+	if (!normalizedIdentity) return null;
+	const emailIdentity = normalizedIdentity.toLowerCase();
+	const matchesIdentity = (account: AccountMetadataV3): boolean =>
+		account.accountId?.trim() === normalizedIdentity ||
+		account.email?.trim().toLowerCase() === emailIdentity;
+	const initialStorage = await loadAccounts();
+	const initialMatches = initialStorage?.accounts.filter(matchesIdentity) ?? [];
+	if (initialMatches.length !== 1) return null;
+	const initialAccount = initialMatches[0];
+	if (!initialAccount) return null;
+	const initialRefreshToken = initialAccount.refreshToken;
+	let refreshed:
+		| {
+				accessToken: string;
+				refreshToken: string;
+				expiresAt: number;
+				idToken?: string;
+				accountId?: string;
+				email?: string;
+		  }
+		| undefined;
+	if (!hasUsableAccessToken(initialAccount, Date.now())) {
+		const refreshResult = await queuedRefresh(initialRefreshToken);
+		if (refreshResult.type === "success") {
+			refreshed = {
+				accessToken: refreshResult.access,
+				refreshToken: refreshResult.refresh,
+				expiresAt: refreshResult.expires,
+				idToken: refreshResult.idToken,
+				accountId: extractAccountId(refreshResult.access),
+				email: sanitizeEmail(
+					extractAccountEmail(refreshResult.access, refreshResult.idToken),
+				),
+			};
+		} else {
+			console.warn(
+				`Switch validation refresh failed: ${normalizeFailureDetail(refreshResult.message, refreshResult.reason)}.`,
+			);
+		}
+	}
+	let selected:
+		| {
+				account: AccountMetadataV3;
+				targetIndex: number;
+				wasDisabled: boolean;
+				synced: boolean;
+		  }
+		| undefined;
+
+	await withAccountStorageTransaction(async (current, persist) => {
+		if (!current || current.accounts.length === 0) return;
+		const matches = current.accounts
+			.map((account, index) => ({ account, index }))
+			.filter(({ account }) => matchesIdentity(account));
+		if (matches.length !== 1) return;
+
+		const nextStorage = structuredClone(current);
+		const targetIndex = matches[0]?.index;
+		if (targetIndex === undefined) return;
+		const account = nextStorage.accounts[targetIndex];
+		if (!account) return;
+		const wasDisabled = account.enabled === false;
+		account.enabled = true;
+		account.lastUsed = Date.now();
+		account.lastSwitchReason = "manual";
+		nextStorage.activeIndex = targetIndex;
+		nextStorage.activeIndexByFamily = nextStorage.activeIndexByFamily ?? {};
+		for (const family of MODEL_FAMILIES) {
+			nextStorage.activeIndexByFamily[family] = targetIndex;
+		}
+		delete nextStorage.pinnedAccountIndex;
+		nextStorage.affinityGeneration = (nextStorage.affinityGeneration ?? 0) + 1;
+
+		let syncIdToken: string | undefined;
+		if (refreshed && account.refreshToken === initialRefreshToken) {
+			account.refreshToken = refreshed.refreshToken;
+			account.accessToken = refreshed.accessToken;
+			account.expiresAt = refreshed.expiresAt;
+			if (refreshed.email) account.email = refreshed.email;
+			applyTokenAccountIdentity(account, refreshed.accountId);
+			syncIdToken = refreshed.idToken;
+		}
+
+		await persist(nextStorage);
+		const synced = await setCodexCliActiveSelection({
+			accountId: account.accountId,
+			email: account.email,
+			accessToken: account.accessToken,
+			refreshToken: account.refreshToken,
+			expiresAt: account.expiresAt,
+			...(syncIdToken ? { idToken: syncIdToken } : {}),
+		});
+		selected = {
+			account: structuredClone(account),
+			targetIndex,
+			wasDisabled,
+			synced,
+		};
+	});
+
+	if (!selected) return null;
+	return {
+		synced: selected.synced,
+		wasDisabled: selected.wasDisabled,
+		targetIndex: selected.targetIndex,
+		account: selected.account,
+	};
 }

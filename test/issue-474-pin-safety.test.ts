@@ -411,6 +411,31 @@ describe("issue #474 — pin-honored review feedback", () => {
 			expect(onDisk.pinnedAccountIndex).toBe(2);
 		});
 
+		it("makes a local disable newer than an already-written operator generation", async () => {
+			const path = makeTmpStoragePath();
+			const initial = createStorage(Date.now(), 3, { affinityGeneration: 1 });
+			writeStorageFile(path, initial);
+			setStoragePathDirect(path);
+			const manager = new AccountManager(undefined, initial);
+
+			writeStorageFile(
+				path,
+				createStorage(Date.now(), 3, {
+					affinityGeneration: 2,
+					activeIndex: 1,
+					activeIndexByFamily: { codex: 1 },
+				}),
+			);
+			manager.syncOperatorStateFromDisk();
+			manager.setAccountEnabled(2, false);
+			await manager.saveToDisk();
+
+			const onDisk = JSON.parse(readFileSync(path, "utf8")) as AccountStorageV3;
+			expect(onDisk.affinityGeneration).toBe(2);
+			expect(onDisk.activeIndex).toBe(1);
+			expect(onDisk.accounts[2]?.enabled).toBe(false);
+		});
+
 		it("omits pinnedAccountIndex when storage has no pin", async () => {
 			const path = makeTmpStoragePath();
 			const storage = createStorage(Date.now(), 2);

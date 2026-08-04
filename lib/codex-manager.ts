@@ -20,7 +20,10 @@ import {
 } from "./codex-manager/account-credentials.js";
 import { runHealthCheck } from "./codex-manager/health-check.js";
 import { runAuthLogin } from "./codex-manager/login-flow.js";
-import { persistAndSyncSelectedAccount } from "./codex-manager/persist-selected-account.js";
+import {
+	persistAndSyncSelectedAccount,
+	persistAndSyncSelectedAccountByIdentity,
+} from "./codex-manager/persist-selected-account.js";
 import {
 	cloneQuotaCacheData,
 	pruneUnsafeQuotaEmailCacheEntry,
@@ -479,6 +482,7 @@ const CLI_COMMAND_HANDLERS: ReadonlyMap<string, CliCommandHandler> = new Map<
 				setStoragePath,
 				loadAccounts,
 				persistAndSyncSelectedAccount,
+				persistAndSyncSelectedAccountByIdentity,
 			}),
 	],
 	[

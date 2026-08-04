@@ -179,10 +179,10 @@ For remote or headless shells, prefer `codex-multi-auth login --device-auth`.
 | Command | What it answers |
 | --- | --- |
 | `codex-multi-auth list` | Alias of `status` — full account/runtime dump |
-| `codex-multi-auth switch <index>` | How do I pin a different saved account for runtime routing? |
-| `codex-multi-auth unpin` | How do I clear a manual pin and resume hybrid rotation? |
+| `codex-multi-auth switch <index>` | How do I change the machine-wide active account without pausing Auto? |
+| `codex-multi-auth unpin` | How do I clear a pin left by an older version? |
 | `codex-multi-auth workspace <account> [workspace]` | How do I list or set an account's active workspace? |
-| `codex-multi-auth best --live` | How do I switch to the forecast-best account (clears any pin)? |
+| `codex-multi-auth best --live` | How do I switch to the forecast-best account? |
 | `codex-multi-auth-codex --account <index\|email\|id>` | How do I force one account for a single wrapper session without changing my default? |
 | `codex-multi-auth forecast --live` | Which account looks best for the next session? |
 
@@ -391,7 +391,8 @@ codex-multi-auth doctor --json
 
 ## Release Notes
 
-- Current stable: [docs/releases/v2.7.1.md](docs/releases/v2.7.1.md) — install via `npm i -g codex-multi-auth`
+- Current stable: [docs/releases/v2.8.0.md](docs/releases/v2.8.0.md) — install via `npm i -g codex-multi-auth`
+- Previous stable: [docs/releases/v2.7.1.md](docs/releases/v2.7.1.md)
 - Previous stable: [docs/releases/v2.7.0.md](docs/releases/v2.7.0.md)
 - Previous stable: [docs/releases/v2.6.0.md](docs/releases/v2.6.0.md)
 - Previous stable: [docs/releases/v2.5.0.md](docs/releases/v2.5.0.md)

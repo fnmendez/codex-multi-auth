@@ -1866,7 +1866,11 @@ export function getRoutingMutexMode(
 	);
 }
 
-const SCHEDULING_STRATEGY_MODES = new Set<string>(["hybrid", "sequential"]);
+const SCHEDULING_STRATEGY_MODES = new Set<string>([
+	"hybrid",
+	"sequential",
+	"staged",
+]);
 
 /**
  * Resolve the account scheduling strategy (issue #509).
@@ -1879,15 +1883,17 @@ const SCHEDULING_STRATEGY_MODES = new Set<string>(["hybrid", "sequential"]);
  *   become eligible again as soon as their quota window recovers, producing the
  *   staggered-recovery pattern requested in #509. A manual pin still overrides
  *   this; sequential mode ignores per-session affinity so all new requests
- *   follow the single active account. The `CODEX_AUTH_SCHEDULING_STRATEGY` env
- *   var accepts the same two values for opt-in trials without editing settings.
+ *   follow the single active account.
+ * - `"staged"` also keeps one machine-wide active account, but uses fresh
+ *   quota-cache polling to drain every account to 90%, then 95%, 98%, and
+ *   finally 100%. It does not use response headers for proactive switching.
  *
  * Concurrency: pure read; safe for concurrent callers. Performs no I/O and is
  * unaffected by Windows filesystem semantics. Contains no secrets.
  */
 export function getSchedulingStrategy(
 	pluginConfig: PluginConfig,
-): "hybrid" | "sequential" {
+): "hybrid" | "sequential" | "staged" {
 	return resolveStringSetting(
 		"CODEX_AUTH_SCHEDULING_STRATEGY",
 		pluginConfig.schedulingStrategy,

@@ -1,6 +1,6 @@
 # Command Reference
 
-Complete command, flag, and hotkey reference for `codex-multi-auth` (package `2.6.1`).
+Complete command, flag, and hotkey reference for `codex-multi-auth` (package `2.8.0`).
 
 ---
 
@@ -86,16 +86,17 @@ Turning `showQuotaDetails` off reduces the line to a bare `live session OK`.
 | Command | Description |
 | --- | --- |
 | `codex-multi-auth list` | Alias of `status` — same full account/runtime dump |
-| `codex-multi-auth switch <index>` | Set active account by index and pin it for runtime routing |
-| `codex-multi-auth unpin` | Clear the manual pin set by `switch` and resume hybrid rotation |
+| `codex-multi-auth switch <index>` | Set the machine-wide active account by index without pausing Auto; sequential/staged modes start the next request there, while hybrid may reselect by score |
+| `codex-multi-auth switch --identity <account-id\|email>` | Atomically resolve a stable identity and set it active; intended for operator automation |
+| `codex-multi-auth unpin` | Clear a pin left by an older version |
 | `codex-multi-auth forecast` | Forecast best account by readiness/risk |
-| `codex-multi-auth best` | Pick and optionally sync the best account (clears any manual pin) |
+| `codex-multi-auth best` | Pick and optionally sync the best account |
 | `codex-multi-auth account ...` | Manage local account policy metadata |
 | `codex-multi-auth workspace <account> [workspace]` | List an account's tracked workspaces, or set its active workspace |
 
 > Sticky session affinity: `switch`, `unpin`, and `best` all bump an
 > `affinityGeneration` counter in storage that the runtime rotation proxy
-> observes via the same mtime-cached read path it uses for the manual pin.
+> observes via its mtime-cached storage read path.
 > When the proxy sees a higher generation than its in-memory tracker, it
 > drops every entry in its session-affinity store. Net effect: a manual
 > change reaches the next desktop-app request even mid-conversation, instead
@@ -199,7 +200,7 @@ wins when both are present.
 
 The pin is **ephemeral and fail-hard**:
 
-- It applies only to this invocation and never changes the persisted `switch` pin,
+- It applies only to this invocation and never changes machine-wide active state,
   so concurrent sessions with different `--account` values do not interfere.
 - The session never rotates. If the chosen account is rate-limited or otherwise
   unavailable, the request fails rather than silently using a different account.
@@ -253,9 +254,9 @@ Notes:
 
 - `pause` and `drain` are enforced by runtime policy (`evaluateRuntimePolicy`):
   paused or drained accounts are blocked from hybrid selection and rotation.
-  Unpause / undrain clear those blocks. A manual pin can still target a specific
-  account; policy-blocked accounts surface as unavailable when selection would
-  otherwise choose them.
+  Unpause / undrain clear those blocks. An ephemeral `--account` pin can still
+  target a specific account; policy-blocked accounts surface as unavailable
+  when selection would otherwise choose them.
 - `weight` accepts values from `0` to `10`; default is `1`. Higher weight adds a
   small score boost during hybrid selection.
 - `tag` values are normalized to lowercase filesystem-safe labels and can
@@ -642,7 +643,7 @@ failure.
 - `CODEX_AUTH_NO_BROWSER=1` suppresses browser launch for automation/headless sessions. False-like values such as `0` and `false` do not disable browser launch by themselves.
 - In non-TTY/manual shells, pass the full redirect URL on stdin, for example: `echo "http://127.0.0.1:1455/auth/callback?code=..." | codex-multi-auth login --manual`.
 - `codex-multi-auth forecast --explain` now keeps the explain breakdown visible in text mode even when dashboard settings hide recommendation summary lines. Pair it with `--json` for machine-readable reasoning snapshots.
-- `codex-multi-auth switch <index>` now also pins the chosen account for runtime routing. The desktop-app rotation proxy honors the pin on every request and hard-fails with HTTP 503 `codex_pinned_account_unavailable` when the pinned account is rate-limited or otherwise unavailable. Run `codex-multi-auth unpin` (or `codex-multi-auth best`) to clear the pin and resume hybrid rotation. See issue #474.
+- `codex-multi-auth switch <index>` changes the machine-wide active account while Auto remains enabled. Sequential and staged modes start the next request from that account; hybrid mode may immediately reselect by score. `switch --identity <account-id|email>` offers an atomic stable-identity variant for operator automation. `unpin` remains available to clear pins persisted by older versions. A leftover legacy pin can still hard-fail with HTTP 503 `codex_pinned_account_unavailable` until it is cleared. See issue #474.
 - Account `pause` / `drain` policy is enforced by `evaluateRuntimePolicy` during selection (blocked accounts are skipped).
 - Live diagnostic probes default to `gpt-5.6-sol`; pass `--model gpt-5.5` (or another supported id) to override.
 - No new npm scripts or storage migration steps were introduced for this auth-flow update.

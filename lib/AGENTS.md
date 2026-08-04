@@ -45,7 +45,7 @@ lib/
 │   ├── app-bind.ts                # persistent packaged-app bind to localhost router
 │   ├── first-run.ts               # one-time durable-install app bind / launcher self-heal
 │   ├── config-toml.ts             # provider config rewrite helpers
-│   ├── rotation-account-selection.ts # pin → sequential|affinity → hybrid → scan
+│   ├── rotation-account-selection.ts # pin → staged/sequential/hybrid strategy → scan
 │   ├── rotation-*.ts              # rotation-proxy state/storage-meta/server-type/token-refresh helpers
 │   ├── runtime-observability.ts   # persisted runtime counters
 │   ├── live-sync.ts               # runtime account sync
@@ -99,7 +99,7 @@ lib/
 | SSE parsing | `request/response-handler.ts` | stream parsing and compatibility fields |
 | Stream failover | `request/stream-failover.ts` | SSE recovery |
 | Failure policy | `request/failure-policy.ts` | retry/failover decisions |
-| Account selection | `rotation.ts`, `accounts.ts`, `runtime/rotation-account-selection.ts` | pin → sequential\|affinity → hybrid → scan |
+| Account selection | `rotation.ts`, `accounts.ts`, `runtime/rotation-account-selection.ts` | pin → staged/sequential/hybrid strategy → scan |
 | Account rate limits | `accounts/rate-limits.ts` | per-account tracking |
 | Usage ledger | `usage/` | append-only local request metadata; redacted rows |
 | Budget guards | `budget-guard.ts` | request/token/cost limits evaluated from usage summaries |

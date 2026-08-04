@@ -74,7 +74,7 @@ Used only for host plugin mode through the host runtime config file.
 | `fallbackToGpt52OnUnsupportedGpt53` | `true` |
 | `unsupportedCodexFallbackChain` | `{}` |
 
-`schedulingStrategy` selects how the runtime proxy picks an account per request. `hybrid` (default) keeps the weighted health/token/freshness selection that spreads load across all available accounts. `sequential` (drain-first) sticks to one active account and only advances to the next available account once the current one is fully exhausted (rate-limited / cooling down / circuit-open); earlier accounts become eligible again as soon as their quota window recovers, staggering recovery across the pool. A manual pin still overrides this, and sequential mode intentionally ignores per-session affinity so all new requests follow the single active account. Overridable per-process via `CODEX_AUTH_SCHEDULING_STRATEGY`.
+`schedulingStrategy` selects how the runtime proxy picks an account per request. `hybrid` (default) keeps the weighted health/token/freshness selection that spreads load across all available accounts. `sequential` (drain-first) sticks to one active account and only advances to the next available account once the current one is fully exhausted (rate-limited / cooling down / circuit-open); earlier accounts become eligible again as soon as their quota window recovers, staggering recovery across the pool. `staged` uses the shared quota cache to advance the global active account through 90%, 95%, 98%, and 100% ceilings. Current manual `switch` commands update that global active account without disabling Auto; only an ephemeral `--account` pin overrides scheduling. Sequential and staged modes intentionally ignore per-session affinity so all new requests follow the global active account. Overridable per-process via `CODEX_AUTH_SCHEDULING_STRATEGY`.
 
 ### Token / Recovery
 
@@ -143,7 +143,7 @@ Upgrade note:
 | `rateLimitMaxBackoffMs` | `60000` |
 | `rateLimitShortRetryThresholdMs` | `5000` |
 
-`pidOffsetEnabled` adds a small deterministic PID-based score offset so parallel wrapper processes bias toward different accounts under high concurrency. Manual pins and health/quota scoring still take precedence. Overridable via `CODEX_AUTH_PID_OFFSET_ENABLED`.
+`pidOffsetEnabled` adds a small deterministic PID-based score offset so parallel wrapper processes bias toward different accounts under high concurrency. Ephemeral `--account` pins and health/quota scoring still take precedence. Overridable via `CODEX_AUTH_PID_OFFSET_ENABLED`.
 
 `routingMutex` controls whether account selection + cursor advance on the runtime proxy hot path is serialized. `"legacy"` (default) runs selection inline for historical performance. `"enabled"` acquires a process-local reentrant async mutex around selection commits. Overridable via `CODEX_AUTH_ROUTING_MUTEX` (`legacy` or `enabled`).
 

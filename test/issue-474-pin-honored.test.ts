@@ -84,7 +84,7 @@ afterEach(() => {
 
 describe("issue #474 — manual pin honored by runtime proxy", () => {
 	describe("switch command", () => {
-		it("writes pinnedAccountIndex via persistAndSyncSelectedAccount with setPin: true", async () => {
+		it("makes the selected account active without creating a persistent pin", async () => {
 			const persist = vi.fn(async () => ({ synced: true, wasDisabled: false }));
 			const deps: SwitchCommandDeps = {
 				setStoragePath: vi.fn(),
@@ -99,14 +99,15 @@ describe("issue #474 — manual pin honored by runtime proxy", () => {
 
 			expect(exit).toBe(0);
 			expect(persist).toHaveBeenCalledWith(
-				expect.objectContaining({
-					targetIndex: 1,
-					switchReason: "manual",
-					setPin: true,
-				}),
+					expect.objectContaining({
+						targetIndex: 1,
+						switchReason: "manual",
+						clearPin: true,
+						bumpAffinityGeneration: true,
+					}),
 			);
 			expect(deps.logInfo).toHaveBeenCalledWith(
-				expect.stringContaining("(pinned for runtime routing)"),
+				expect.stringContaining("(auto rotation remains enabled)"),
 			);
 		});
 	});
@@ -825,4 +826,3 @@ describe("issue #474 — manual pin honored by runtime proxy", () => {
 		});
 	});
 });
-

@@ -1058,6 +1058,33 @@ export class AccountManager {
 	}
 
 	/**
+	 * Commit one machine-wide active account for every model family.
+	 *
+	 * Staged scheduling deliberately has no per-session or per-family affinity:
+	 * every request on the machine must observe the same active account.
+	 */
+	markGloballySwitched(
+		account: ManagedAccount,
+		reason: "rate-limit" | "initial" | "rotation" | "manual",
+	): void {
+		if (
+			MODEL_FAMILIES.every(
+				(family) => this.currentAccountIndexByFamily[family] === account.index,
+			)
+		) {
+			return;
+		}
+		account.lastSwitchReason = reason;
+		const count = this.accounts.length;
+		for (const family of MODEL_FAMILIES) {
+			this.currentAccountIndexByFamily[family] = account.index;
+			if (count > 0) {
+				this.cursorByFamily[family] = (account.index + 1) % count;
+			}
+		}
+	}
+
+	/**
 	 * PR-N / R4: configure routing-mutex mode for this pool.
 	 * Callers typically derive the value from `getRoutingMutexMode(pluginConfig)`
 	 * at plugin init / settings reload. Called frequently during tests too; no
@@ -1319,48 +1346,74 @@ export class AccountManager {
 		return snapshot;
 	}
 
-	private buildStorageSnapshot(): AccountStorageV3 {
-		const activeIndexByFamily: Partial<Record<ModelFamily, number>> = {};
-		for (const family of MODEL_FAMILIES) {
-			const raw = this.currentAccountIndexByFamily[family];
-			activeIndexByFamily[family] = clampNonNegativeInt(raw, 0);
-		}
-
-		const activeIndex = clampNonNegativeInt(activeIndexByFamily.codex, 0);
-
+	/**
+	 * Adopt a newer operator-authored routing generation before applying a
+	 * local runtime mutation. Callers that are about to disable an account use
+	 * this first so their later mutation cannot be mistaken for stale state.
+	 */
+	syncOperatorStateFromDisk(): void {
 		// Race protection: a CLI `switch`/`unpin`/`best` may have written a NEW
 		// pin/gen between proxy startup (or the last save) and now. If we
 		// persisted our stale instance values, we'd silently clobber the CLI
 		// update on every routine save (rate-limit, cooldown, near-quota refund,
 		// etc.). Re-read just before snapshotting and prefer the fresher value.
 		// See #474.
-		let effectivePinnedAccountIndex = this.pinnedAccountIndex;
-		let effectiveAffinityGeneration = this.affinityGeneration;
 		try {
 			const onDisk = readPinAndGenFromDisk(getStoragePath());
-			if (onDisk.affinityGeneration > effectiveAffinityGeneration) {
-				effectiveAffinityGeneration = onDisk.affinityGeneration;
+			if (onDisk.affinityGeneration > this.affinityGeneration) {
+				this.affinityGeneration = onDisk.affinityGeneration;
 				// The pin is part of the same atomic write the CLI performs when
 				// it bumps the generation, so a strictly-greater on-disk gen is
 				// the signal that the disk pin is the authoritative one.
-				effectivePinnedAccountIndex = onDisk.pinnedAccountIndex;
+				this.pinnedAccountIndex = onDisk.pinnedAccountIndex;
+				for (const family of MODEL_FAMILIES) {
+					const diskIndex =
+						onDisk.activeIndexByFamily[family] ?? onDisk.activeIndex;
+					if (
+						typeof diskIndex === "number" &&
+						diskIndex >= 0 &&
+						diskIndex < this.accounts.length
+					) {
+						this.currentAccountIndexByFamily[family] = diskIndex;
+						this.cursorByFamily[family] = diskIndex;
+					}
+				}
+				for (let index = 0; index < this.accounts.length; index += 1) {
+					const account = this.accounts[index];
+					if (!account) continue;
+					const diskEnabled = onDisk.enabledByIndex[index];
+					if (diskEnabled === false) {
+						account.enabled = false;
+					} else if (index < onDisk.enabledByIndex.length) {
+						account.enabled = true;
+					}
+				}
 			}
 			// Validate the refreshed pin against the live account count.
 			if (
-				effectivePinnedAccountIndex !== undefined &&
-				(effectivePinnedAccountIndex < 0 ||
-					effectivePinnedAccountIndex >= this.accounts.length)
+				this.pinnedAccountIndex !== undefined &&
+				(this.pinnedAccountIndex < 0 ||
+					this.pinnedAccountIndex >= this.accounts.length)
 			) {
-				effectivePinnedAccountIndex = undefined;
+				this.pinnedAccountIndex = undefined;
 			}
-			// Cache the refreshed values so subsequent saves start from the
-			// freshest known state without re-reading every time.
-			this.pinnedAccountIndex = effectivePinnedAccountIndex;
-			this.affinityGeneration = effectiveAffinityGeneration;
 		} catch {
 			// Disk read failures fall back to in-memory values; better than
 			// dropping the snapshot save entirely.
 		}
+	}
+
+	private buildStorageSnapshot(): AccountStorageV3 {
+		this.syncOperatorStateFromDisk();
+		const effectivePinnedAccountIndex = this.pinnedAccountIndex;
+		const effectiveAffinityGeneration = this.affinityGeneration;
+
+		const activeIndexByFamily: Partial<Record<ModelFamily, number>> = {};
+		for (const family of MODEL_FAMILIES) {
+			const raw = this.currentAccountIndexByFamily[family];
+			activeIndexByFamily[family] = clampNonNegativeInt(raw, 0);
+		}
+		const activeIndex = clampNonNegativeInt(activeIndexByFamily.codex, 0);
 
 		const snapshot: AccountStorageV3 = {
 			version: 3,

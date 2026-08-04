@@ -16,7 +16,7 @@ import type { SessionAffinityStore } from "../session-affinity.js";
 export interface RotationProxyStateInit {
 	activeAccountManager: AccountManager;
 	routingMutexMode: "enabled" | "legacy";
-	schedulingStrategy: "hybrid" | "sequential";
+	schedulingStrategy: "hybrid" | "sequential" | "staged";
 	fetchImpl: typeof fetch;
 	upstreamBaseUrl: string;
 	clientApiKey: string;

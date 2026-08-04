@@ -2,7 +2,7 @@
 
 Reference for dashboard display settings and runtime `pluginConfig` values available from `codex-multi-auth login` -> `Settings`.
 
-`pluginConfig` is the persisted compatibility name for runtime settings. It covers wrapper/runtime rotation behavior and optional plugin-host behavior. Defaults below match `DEFAULT_PLUGIN_CONFIG` in `lib/config.ts` (package `2.6.1`).
+`pluginConfig` is the persisted compatibility name for runtime settings. It covers wrapper/runtime rotation behavior and optional plugin-host behavior. Defaults below match `DEFAULT_PLUGIN_CONFIG` in `lib/config.ts` (package `2.8.0`).
 
 ---
 
@@ -145,7 +145,7 @@ Named backup behavior:
 | Key | Default | Effect |
 | --- | --- | --- |
 | `codexRuntimeRotationProxy` | `true` | Enable the default-on localhost Responses proxy for forwarded official Codex CLI/app sessions |
-| `schedulingStrategy` | `hybrid` | Account scheduling: `hybrid` spreads load across all available accounts; `sequential` (drain-first) keeps one active account until it is fully exhausted, then advances to the next |
+| `schedulingStrategy` | `hybrid` | Account scheduling: `hybrid` spreads load, `sequential` drains one account fully, and `staged` drains every account to 90%, then 95%, 98%, and 100% using the polled quota cache |
 | `routingMutex` | `legacy` | `legacy` (default) or `enabled` to serialize account selection **within a single process** |
 | `pidOffsetEnabled` | `true` | Bias parallel processes toward different accounts under high concurrency (no-op for single-account pools; pin + health still win) |
 | `minRotationIntervalMs` | `60000` | Minimum bias window toward the last-served account before free hybrid switch (set `0` to disable) |

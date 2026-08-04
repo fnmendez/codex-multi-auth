@@ -7,15 +7,20 @@ const {
 	setCodexCliActiveSelectionMock,
 	saveAccountsMock,
 	readAffinityGenerationFromDiskMock,
+	withAccountStorageTransactionMock,
+	loadAccountsMock,
 } = vi.hoisted(() => ({
 	queuedRefreshMock: vi.fn(),
 	setCodexCliActiveSelectionMock: vi.fn(),
 	saveAccountsMock: vi.fn(),
 	readAffinityGenerationFromDiskMock: vi.fn(),
+	withAccountStorageTransactionMock: vi.fn(),
+	loadAccountsMock: vi.fn(),
 }));
 
 vi.mock("../lib/refresh-queue.js", async (importOriginal) => {
-	const actual = await importOriginal<typeof import("../lib/refresh-queue.js")>();
+	const actual =
+		await importOriginal<typeof import("../lib/refresh-queue.js")>();
 	return { ...actual, queuedRefresh: queuedRefreshMock };
 });
 
@@ -30,12 +35,15 @@ vi.mock("../lib/storage.js", async (importOriginal) => {
 		saveAccounts: saveAccountsMock,
 		getStoragePath: () => "/tmp/accounts.json",
 		readAffinityGenerationFromDisk: readAffinityGenerationFromDiskMock,
+		withAccountStorageTransaction: withAccountStorageTransactionMock,
+		loadAccounts: loadAccountsMock,
 	};
 });
 
-const { persistAndSyncSelectedAccount } = await import(
-	"../lib/codex-manager/persist-selected-account.js"
-);
+const {
+	persistAndSyncSelectedAccount,
+	persistAndSyncSelectedAccountByIdentity,
+} = await import("../lib/codex-manager/persist-selected-account.js");
 
 // Fixtures must be relative to the real clock: the function calls Date.now()
 // internally to decide token freshness.
@@ -75,6 +83,8 @@ beforeEach(() => {
 	saveAccountsMock.mockResolvedValue(undefined);
 	setCodexCliActiveSelectionMock.mockResolvedValue(true);
 	readAffinityGenerationFromDiskMock.mockReturnValue(0);
+	withAccountStorageTransactionMock.mockReset();
+	loadAccountsMock.mockReset();
 	// Loud default: only the stale-token tests may reach the refresh queue,
 	// and they install their own result. Anything else is a test bug.
 	queuedRefreshMock.mockRejectedValue(new Error("unexpected refresh call"));
@@ -86,6 +96,106 @@ afterEach(() => {
 });
 
 describe("persistAndSyncSelectedAccount", () => {
+	it("resolves a stable identity against the ordering held by the transaction", async () => {
+		const current = storageWith([account("b"), account("a")], 1, {
+			codex: 1,
+		});
+		current.affinityGeneration = 7;
+		current.pinnedAccountIndex = 1;
+		loadAccountsMock.mockResolvedValue(structuredClone(current));
+		let persisted: AccountStorageV3 | null = null;
+		withAccountStorageTransactionMock.mockImplementation(
+			async (
+				handler: (
+					storage: AccountStorageV3,
+					persist: (next: AccountStorageV3) => Promise<void>,
+				) => Promise<void>,
+			) =>
+				handler(current, async (next) => {
+					persisted = structuredClone(next);
+				}),
+		);
+
+		const result = await persistAndSyncSelectedAccountByIdentity("acc_b");
+
+		expect(result?.targetIndex).toBe(0);
+		expect(persisted).toMatchObject({
+			activeIndex: 0,
+			affinityGeneration: 8,
+		});
+		expect(persisted?.pinnedAccountIndex).toBeUndefined();
+		for (const family of MODEL_FAMILIES) {
+			expect(persisted?.activeIndexByFamily[family]).toBe(0);
+		}
+		expect(setCodexCliActiveSelectionMock).toHaveBeenCalledWith(
+			expect.objectContaining({ accountId: "acc_b", email: "b@example.com" }),
+		);
+	});
+
+	it("refreshes before entering the cross-process mutation section", async () => {
+		const current = storageWith([account("a")], 0, { codex: 0 });
+		current.accounts[0]!.expiresAt = 0;
+		loadAccountsMock.mockResolvedValue(structuredClone(current));
+		let refreshFinished = false;
+		queuedRefreshMock.mockImplementation(async () => {
+			refreshFinished = true;
+			return {
+				type: "success",
+				access: "fresh-access",
+				refresh: "fresh-refresh",
+				expires: Date.now() + 60_000,
+				idToken: "fresh-id",
+			};
+		});
+		withAccountStorageTransactionMock.mockImplementation(
+			async (
+				handler: (
+					storage: AccountStorageV3,
+					persist: (next: AccountStorageV3) => Promise<void>,
+				) => Promise<void>,
+			) => {
+				expect(refreshFinished).toBe(true);
+				await handler(structuredClone(current), async () => undefined);
+			},
+		);
+
+		const result = await persistAndSyncSelectedAccountByIdentity("acc_a");
+
+		expect(result?.account.accessToken).toBe("fresh-access");
+		expect(setCodexCliActiveSelectionMock).toHaveBeenCalledWith(
+			expect.objectContaining({ accessToken: "fresh-access" }),
+		);
+	});
+
+	it("syncs Codex CLI state before releasing the storage transaction", async () => {
+		const current = storageWith([account("a")], 0, { codex: 0 });
+		loadAccountsMock.mockResolvedValue(structuredClone(current));
+		let transactionActive = false;
+		setCodexCliActiveSelectionMock.mockImplementation(async () => {
+			expect(transactionActive).toBe(true);
+			return true;
+		});
+		withAccountStorageTransactionMock.mockImplementation(
+			async (
+				handler: (
+					storage: AccountStorageV3,
+					persist: (next: AccountStorageV3) => Promise<void>,
+				) => Promise<void>,
+			) => {
+				transactionActive = true;
+				try {
+					await handler(structuredClone(current), async () => undefined);
+				} finally {
+					transactionActive = false;
+				}
+			},
+		);
+
+		await expect(
+			persistAndSyncSelectedAccountByIdentity("acc_a"),
+		).resolves.toMatchObject({ synced: true });
+	});
+
 	it("throws for an out-of-range selection", async () => {
 		await expect(
 			persistAndSyncSelectedAccount({

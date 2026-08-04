@@ -80,6 +80,7 @@ import type {
 	RuntimeRotationProxyStatus,
 } from "./runtime/rotation-server-types.js";
 import { readStorageMetaFromDisk } from "./runtime/rotation-storage-meta.js";
+import { parseCodexQuotaSnapshot } from "./runtime/quota-headers.js";
 import {
 	applyMonotonicAuthCooldown,
 	DEFAULT_AUTH_FAILURE_COOLDOWN_MS,
@@ -88,6 +89,17 @@ import {
 import { SessionAffinityStore } from "./session-affinity.js";
 import type { RequestBody } from "./types.js";
 import { isRecord } from "./utils.js";
+import {
+	flushQuotaCacheWrites,
+	loadQuotaCache,
+	type QuotaCacheEntry,
+	upsertQuotaCacheEntry,
+} from "./quota-cache.js";
+import {
+	buildQuotaEmailFallbackState,
+	findQuotaCacheEntryForAccount,
+} from "./quota-readiness.js";
+import { withAccountStorageTransaction } from "./storage.js";
 
 // Re-exports: these symbols were defined in this module before the §4.1.3
 // phase-1 and phase-2 carves and are part of its public surface (lib/index.ts
@@ -158,8 +170,65 @@ function toUrlHost(host: string): string {
 // level-gated and carry the per-request correlation id set in handleRequest.
 const proxyLog = createLogger("runtime-proxy");
 const DEFAULT_QUOTA_REMAINING_THRESHOLD = 10;
+const STAGED_QUOTA_MAX_AGE_MS = 2 * 60_000;
 
 const DEFAULT_MAX_RUNTIME_ACCOUNT_ATTEMPTS = 4;
+
+function quotaUsedPercent(
+	entry: QuotaCacheEntry | null | undefined,
+	now = Date.now(),
+): number | null {
+	if (!entry) return null;
+	const values = [entry.primary, entry.secondary]
+		.map((window) =>
+			(typeof window.resetAtMs === "number" && now >= window.resetAtMs) ||
+			(typeof window.resetAtMs !== "number" &&
+				typeof window.windowMinutes === "number" &&
+				window.windowMinutes > 0 &&
+				now >= entry.updatedAt + window.windowMinutes * 60_000)
+				? 0
+				: window.usedPercent,
+		)
+		.filter(
+		(value): value is number =>
+			typeof value === "number" && Number.isFinite(value),
+		);
+	if (values.length === 0) return null;
+	return Math.max(0, Math.min(100, Math.max(...values)));
+}
+
+export async function loadStagedUsageByAccount(
+	accountManager: AccountManager,
+	now: number,
+	activeIndex: number | null | undefined,
+): Promise<Map<number, number>> {
+	const cache = await loadQuotaCache();
+	const usage = new Map<number, number>();
+	const accounts = accountManager.getAccountsSnapshot();
+	const emailFallbackState = buildQuotaEmailFallbackState(accounts);
+	for (const account of accounts) {
+		const entry = findQuotaCacheEntryForAccount(
+			cache,
+			account,
+			accounts,
+			emailFallbackState,
+		);
+		if (!entry) continue;
+		// The active account must be fresh because it is continuously producing
+		// traffic. A dormant peer's last value is a conservative upper bound: its
+		// usage cannot increase locally without new headers, and reset timestamps
+		// below turn elapsed windows back into zero.
+		if (
+			account.index === activeIndex &&
+			now - entry.updatedAt > STAGED_QUOTA_MAX_AGE_MS
+		) {
+			continue;
+		}
+		const used = quotaUsedPercent(entry, now);
+		if (used !== null) usage.set(account.index, used);
+	}
+	return usage;
+}
 
 const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
 const MAX_THREAD_GOAL_FALLBACKS = 512;
@@ -295,6 +364,7 @@ async function persistRuntimeActiveAccount(
 	family: ModelFamily,
 	isPinned: boolean,
 	schedulingStrategy: string,
+	expectedAffinityGeneration: number,
 ): Promise<void> {
 	if (isPinned) {
 		// When the user has manually pinned an account, the proxy MUST NOT
@@ -329,12 +399,40 @@ async function persistRuntimeActiveAccount(
 		// the legacy branch cannot silently clobber the sequential drain order.
 		if (
 			accountManager.getRoutingMutexMode() !== "enabled" &&
-			schedulingStrategy !== "sequential"
+			schedulingStrategy !== "sequential" &&
+			schedulingStrategy !== "staged"
 		) {
 			await accountManager.markSwitchedLocked(account, "rotation", family);
 		}
 		accountManager.saveToDiskDebounced();
-		await accountManager.syncCodexCliActiveSelectionForIndex(account.index);
+		await withAccountStorageTransaction(async (current) => {
+			// A manual switch persists its new active account, clears any pin, bumps
+			// affinityGeneration, and updates the official Codex mirror while holding
+			// this same cross-process mutation lock. If that transaction completed
+			// while this request awaited upstream, its newer mirror is authoritative.
+			if (
+				(current?.affinityGeneration ?? 0) !== expectedAffinityGeneration
+			) {
+				return;
+			}
+			if (current) {
+				const accountId = readTrimmedString(account.accountId);
+				const email = readTrimmedString(account.email)?.toLowerCase() ?? null;
+				const uniqueAccountIdMatch =
+					accountId !== null &&
+					current.accounts.filter(
+						(candidate) => readTrimmedString(candidate.accountId) === accountId,
+					).length === 1;
+				const uniqueEmailMatch =
+					email !== null &&
+					current.accounts.filter(
+						(candidate) =>
+							readTrimmedString(candidate.email)?.toLowerCase() === email,
+					).length === 1;
+				if (!uniqueAccountIdMatch && !uniqueEmailMatch) return;
+			}
+			await accountManager.syncCodexCliActiveSelectionForIndex(account.index);
+		});
 	} catch {
 		// Runtime forwarding must not fail after a valid upstream response just
 		// because the local status mirrors are temporarily locked.
@@ -776,6 +874,7 @@ export async function startRuntimeRotationProxy(
 		close: async () => {
 			await closeServer(server, sockets);
 			await state.activeAccountManager.flushPendingSave();
+			await flushQuotaCacheWrites();
 		},
 		getStatus: () => ({
 			...state.status,
@@ -837,6 +936,29 @@ async function handleRequestInner(
 			isResponsesRequest || (isThreadGoalRequest && req.method === "POST")
 				? await readRequestBody(req, state.maxRequestBodyBytes)
 				: Buffer.alloc(0);
+		// Read routing state after the body so a concurrent manual switch made
+		// during a large upload applies to this request.
+		let storageMeta = readStorageMetaFromDisk();
+		if (storageMeta.affinityGeneration > state.lastObservedAffinityGeneration) {
+			await withRoutingMutex(state.routingMutexMode, async () => {
+				if (
+					storageMeta.affinityGeneration <=
+					state.lastObservedAffinityGeneration
+				) {
+					return;
+				}
+				const reloaded = await AccountManager.loadFromDisk();
+				reloaded.setRoutingMutexMode(state.routingMutexMode);
+				state.activeAccountManager = reloaded;
+				state.knownAccountManagers.add(reloaded);
+				accountManager = reloaded;
+				state.sessionAffinityStore?.clearAll();
+				state.lastObservedAffinityGeneration =
+					storageMeta.affinityGeneration;
+			});
+			storageMeta = readStorageMetaFromDisk();
+			accountManager = state.activeAccountManager;
+		}
 		const context = isModelsRequest
 			? buildModelsRequestContext(req)
 			: isThreadGoalRequest
@@ -935,7 +1057,14 @@ async function handleRequestInner(
 		// otherwise glue an in-flight chat thread to the previously selected
 		// account. The proxy itself never bumps the generation, so its own
 		// debounced disk writes do not clear affinity. See issue #474.
-		const storageMeta = readStorageMetaFromDisk();
+		const stagedUsageByAccount =
+			state.schedulingStrategy === "staged"
+				? await loadStagedUsageByAccount(
+						accountManager,
+						state.now(),
+						storageMeta.activeIndex,
+					)
+				: undefined;
 		// The ephemeral --account pin (issue #623) takes precedence over the
 		// persisted `switch` pin for this invocation, without ever mutating disk
 		// state. Use `??` (not `||`) so a forced index of 0 is honored. When set,
@@ -944,10 +1073,6 @@ async function handleRequestInner(
 		// applies unchanged because it all keys off `pinnedIndex` / `isPinned`.
 		const pinnedIndex = state.forcedAccountIndex ?? storageMeta.pinnedAccountIndex;
 		const isPinned = typeof pinnedIndex === "number";
-		if (storageMeta.affinityGeneration > state.lastObservedAffinityGeneration) {
-			state.sessionAffinityStore?.clearAll();
-			state.lastObservedAffinityGeneration = storageMeta.affinityGeneration;
-		}
 
 		while (
 			attemptedIndexes.size < accountCount &&
@@ -989,6 +1114,8 @@ async function handleRequestInner(
 					stickyBoostByAccount: rotationStickyBoost,
 					pidOffsetEnabled: state.pidOffsetEnabled,
 					schedulingStrategy: state.schedulingStrategy,
+					globalActiveIndex: storageMeta.activeIndex,
+					stagedUsageByAccount,
 				});
 			const selected =
 				state.routingMutexMode === "enabled"
@@ -997,7 +1124,8 @@ async function handleRequestInner(
 							if (
 								candidate &&
 								pinnedIndex === null &&
-								state.schedulingStrategy !== "sequential"
+								state.schedulingStrategy !== "sequential" &&
+								state.schedulingStrategy !== "staged"
 							) {
 								// Re-commit the cursor under the held mutex. Skipped when a
 								// manual pin is active so the proxy never clobbers the pin
@@ -1166,6 +1294,27 @@ async function handleRequestInner(
 				continue;
 			}
 
+			const quotaSnapshot = parseCodexQuotaSnapshot(
+				upstream.headers,
+				upstream.status,
+			);
+			if (quotaSnapshot) {
+				const entry: QuotaCacheEntry = {
+					updatedAt: state.now(),
+					status: quotaSnapshot.status,
+					model: context.model ?? CURRENT_CODEX_MODEL,
+					planType: quotaSnapshot.planType,
+					primary: quotaSnapshot.primary,
+					secondary: quotaSnapshot.secondary,
+				};
+				void upsertQuotaCacheEntry({
+					accountId: refreshed.account.accountId,
+					email: refreshed.account.email,
+					entry,
+					accounts: accountManager.getAccountsSnapshot(),
+				});
+			}
+
 			if (upstream.status === HTTP_STATUS.TOO_MANY_REQUESTS) {
 				const bodyText = await readErrorBody(upstream, state.streamStallTimeoutMs);
 				const retryAfterMs =
@@ -1195,6 +1344,11 @@ async function handleRequestInner(
 				const bodyText = await readErrorBody(upstream, state.streamStallTimeoutMs);
 				const errorCode = extractErrorCodeFromBody(bodyText);
 				if (isWorkspaceDisabledError(upstream.status, errorCode, bodyText)) {
+					// Adopt any operator generation first, then make this newer local
+					// disable authoritative. Otherwise a switch that landed just before
+					// the 402 could be misread as newer and re-enable this account while
+					// the disable is being flushed.
+					accountManager.syncOperatorStateFromDisk();
 					const accountWasEnabled =
 						accountManager.getAccountByIndex(refreshed.account.index)?.enabled !==
 						false;
@@ -1210,7 +1364,7 @@ async function handleRequestInner(
 							context.model,
 						);
 						accountManager.setAccountEnabled(refreshed.account.index, false);
-						accountManager.saveToDiskDebounced();
+						await accountManager.saveToDisk();
 					}
 					state.sessionAffinityStore?.forgetSession(context.sessionKey);
 					exhaustionReason = "deactivated";
@@ -1392,7 +1546,7 @@ async function handleRequestInner(
 				state.quotaRemainingPercentThreshold,
 				state.now(),
 			);
-			if (nearExhaustionWaitMs > 0) {
+			if (nearExhaustionWaitMs > 0 && state.schedulingStrategy !== "staged") {
 				accountManager.markRateLimitedWithReason(
 					refreshed.account,
 					nearExhaustionWaitMs,
@@ -1403,11 +1557,13 @@ async function handleRequestInner(
 				state.sessionAffinityStore?.forgetSession(context.sessionKey);
 				accountManager.saveToDiskDebounced();
 			} else {
-				state.sessionAffinityStore?.remember(
-					context.sessionKey,
-					refreshed.account.index,
-					state.now(),
-				);
+				if (state.schedulingStrategy !== "staged") {
+					state.sessionAffinityStore?.remember(
+						context.sessionKey,
+						refreshed.account.index,
+						state.now(),
+					);
+				}
 				if (refreshed.account.index !== state.lastGlobalAccountIndex) {
 					state.lastGlobalAccountIndex = refreshed.account.index;
 				}
@@ -1419,6 +1575,7 @@ async function handleRequestInner(
 				context.family,
 				isPinned && refreshed.account.index === pinnedIndex,
 				state.schedulingStrategy,
+				storageMeta.affinityGeneration,
 			);
 
 			const forwarded = await forwardStreamingResponse(
